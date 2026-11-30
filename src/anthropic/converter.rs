@@ -282,10 +282,10 @@ fn validate_thinking(req: &MessagesRequest) -> Result<(), ConversionError> {
                 ));
             }
         }
-        "disabled" => {
+        "disabled" | "between_tools" => {
             if thinking.budget_tokens.is_some() || thinking.display.is_some() {
                 return Err(ConversionError::InvalidThinking(
-                    "disabled 模式不能提供 budget_tokens 或 display".to_string(),
+                    "disabled/between_tools 模式不能提供 budget_tokens 或 display".to_string(),
                 ));
             }
         }
@@ -990,7 +990,11 @@ fn build_history(
         if msg.role == "user" {
             // 先处理累积的 assistant 消息
             if !assistant_buffer.is_empty() {
-                let merged = merge_assistant_messages(&assistant_buffer, tool_name_map)?;
+                let merged = merge_assistant_messages(
+                    &assistant_buffer,
+                    tool_name_map,
+                    model_supports_native_reasoning(&req.model),
+                )?;
                 history.push(Message::Assistant(merged));
                 assistant_buffer.clear();
             }
@@ -1009,7 +1013,11 @@ fn build_history(
 
     // 处理末尾累积的 assistant 消息
     if !assistant_buffer.is_empty() {
-        let merged = merge_assistant_messages(&assistant_buffer, tool_name_map)?;
+        let merged = merge_assistant_messages(
+            &assistant_buffer,
+            tool_name_map,
+            model_supports_native_reasoning(&req.model),
+        )?;
         history.push(Message::Assistant(merged));
     }
 
@@ -1080,6 +1088,7 @@ fn merge_user_messages(
 fn convert_assistant_message(
     msg: &super::types::Message,
     tool_name_map: &mut HashMap<String, String>,
+    native_reasoning: bool,
 ) -> Result<HistoryAssistantMessage, ConversionError> {
     let mut thinking_content = String::new();
     let mut text_content = String::new();
@@ -1147,7 +1156,7 @@ fn convert_assistant_message(
         } else {
             text_content
         }
-    } else if !thinking_content.is_empty() {
+    } else if !native_reasoning && !thinking_content.is_empty() {
         if !text_content.is_empty() {
             format!(
                 "<thinking>{}</thinking>\n\n{}",
@@ -1180,10 +1189,11 @@ fn convert_assistant_message(
 fn merge_assistant_messages(
     messages: &[&super::types::Message],
     tool_name_map: &mut HashMap<String, String>,
+    native_reasoning: bool,
 ) -> Result<HistoryAssistantMessage, ConversionError> {
     assert!(!messages.is_empty());
     if messages.len() == 1 {
-        return convert_assistant_message(messages[0], tool_name_map);
+        return convert_assistant_message(messages[0], tool_name_map, native_reasoning);
     }
 
     let mut all_tool_uses: Vec<ToolUseEntry> = Vec::new();
@@ -1202,7 +1212,7 @@ fn merge_assistant_messages(
         .count();
 
     for msg in messages {
-        let converted = convert_assistant_message(msg, tool_name_map)?;
+        let converted = convert_assistant_message(msg, tool_name_map, native_reasoning)?;
         let am = converted.assistant_response_message;
         if !am.content.trim().is_empty() {
             content_parts.push(am.content);
@@ -1350,6 +1360,33 @@ mod tests {
         assert_eq!(fields["thinking"]["type"], "adaptive");
         assert_eq!(fields["thinking"]["display"], "omitted");
         assert_eq!(fields["output_config"]["effort"], "xhigh");
+    }
+
+    #[test]
+    fn between_tools_disables_reasoning_without_rejecting_request() {
+        let req = MessagesRequest {
+            model: "claude-sonnet-5-5".to_string(),
+            max_tokens: 1024,
+            messages: vec![super::super::types::Message {
+                role: "user".to_string(),
+                content: serde_json::json!("test"),
+            }],
+            stream: false,
+            system: None,
+            tools: None,
+            tool_choice: None,
+            thinking: Some(super::super::types::Thinking {
+                thinking_type: "between_tools".to_string(),
+                budget_tokens: None,
+                display: None,
+            }),
+            output_config: None,
+            metadata: None,
+        };
+
+        validate_thinking(&req).expect("OMP thinking-off mode should be accepted");
+        assert!(!req.thinking.as_ref().unwrap().is_enabled());
+        assert!(build_additional_model_request_fields(&req).is_none());
     }
 
     #[test]
@@ -2092,7 +2129,8 @@ mod tests {
             ]),
         };
 
-        let result = convert_assistant_message(&msg, &mut HashMap::new()).expect("应该成功转换");
+        let result =
+            convert_assistant_message(&msg, &mut HashMap::new(), false).expect("应该成功转换");
 
         // 验证 content 不为空（使用占位符）
         assert!(
@@ -2127,7 +2165,8 @@ mod tests {
             ]),
         };
 
-        let result = convert_assistant_message(&msg, &mut HashMap::new()).expect("应该成功转换");
+        let result =
+            convert_assistant_message(&msg, &mut HashMap::new(), false).expect("应该成功转换");
 
         // 验证 content 使用原始文本（不是占位符）
         assert_eq!(
@@ -2240,7 +2279,8 @@ mod tests {
         };
 
         let messages: Vec<&AnthropicMessage> = vec![&msg1, &msg2];
-        let result = merge_assistant_messages(&messages, &mut HashMap::new()).expect("合并应成功");
+        let result =
+            merge_assistant_messages(&messages, &mut HashMap::new(), false).expect("合并应成功");
 
         let content = &result.assistant_response_message.content;
         assert!(content.contains("<thinking>"), "应包含 thinking 标签");
@@ -2263,6 +2303,21 @@ mod tests {
             .expect("应有 tool_uses");
         assert_eq!(tool_uses.len(), 1);
         assert_eq!(tool_uses[0].tool_use_id, "toolu_01ABC");
+
+        let native_result = merge_assistant_messages(&messages, &mut HashMap::new(), true)
+            .expect("原生 reasoning 合并应成功");
+        assert!(
+            !native_result
+                .assistant_response_message
+                .content
+                .contains("<thinking>"),
+            "原生 reasoning 不应退化为文本 thinking 标签"
+        );
+        assert_eq!(
+            native_result.assistant_response_message.content,
+            "Let me read that file."
+        );
+        assert!(native_result.assistant_response_message.tool_uses.is_some());
     }
 
     #[test]
@@ -2283,7 +2338,7 @@ mod tests {
         };
 
         // When: the response is converted into a Kiro history message.
-        let converted = convert_assistant_message(&message, &mut HashMap::new())
+        let converted = convert_assistant_message(&message, &mut HashMap::new(), true)
             .expect("assistant message conversion should succeed");
         let json = serde_json::to_value(converted).expect("history message should serialize");
 
@@ -2362,7 +2417,7 @@ mod tests {
         };
 
         // When: the response is converted into Kiro history.
-        let converted = convert_assistant_message(&message, &mut HashMap::new())
+        let converted = convert_assistant_message(&message, &mut HashMap::new(), true)
             .expect("assistant message conversion should succeed");
         let json = serde_json::to_value(converted).expect("history message should serialize");
 
@@ -2386,7 +2441,7 @@ mod tests {
         };
 
         // When: the response is converted into Kiro history.
-        let converted = convert_assistant_message(&message, &mut HashMap::new())
+        let converted = convert_assistant_message(&message, &mut HashMap::new(), true)
             .expect("assistant message conversion should succeed");
 
         // Then: no unverifiable machine reasoning is sent upstream.
@@ -2396,6 +2451,8 @@ mod tests {
                 .reasoning_content
                 .is_none()
         );
+        assert!(!converted.assistant_response_message.content.contains("<thinking>"));
+        assert!(converted.assistant_response_message.content.is_empty());
     }
 
     #[test]
@@ -2411,7 +2468,7 @@ mod tests {
         };
 
         // When: the response is converted into Kiro history.
-        let converted = convert_assistant_message(&message, &mut HashMap::new())
+        let converted = convert_assistant_message(&message, &mut HashMap::new(), true)
             .expect("assistant message conversion should succeed");
         let json = serde_json::to_value(converted).expect("history message should serialize");
 
