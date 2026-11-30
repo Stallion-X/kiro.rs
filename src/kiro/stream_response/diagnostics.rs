@@ -25,6 +25,25 @@ struct ResponseMetadata {
 }
 
 #[derive(Debug)]
+pub(crate) struct StreamEofDiagnostics {
+    pub(crate) stream_id: Uuid,
+    pub(crate) attempt: usize,
+    pub(crate) http_version: Version,
+    pub(crate) content_length: Option<u64>,
+    pub(crate) transfer_encoding: Option<String>,
+    pub(crate) connection: Option<String>,
+    pub(crate) aws_request_id: Option<String>,
+    pub(crate) elapsed: Duration,
+    pub(crate) idle: Duration,
+    pub(crate) chunks_read: usize,
+    pub(crate) bytes_read: usize,
+    pub(crate) decoder_error: Option<String>,
+    pub(crate) event_types: Vec<String>,
+    pub(crate) events_decoded: usize,
+    pub(crate) context_usage_percentage: Option<f64>,
+}
+
+#[derive(Debug)]
 pub(crate) struct StreamReadError {
     pub(crate) stream_id: Uuid,
     pub(crate) attempt: usize,
@@ -49,6 +68,7 @@ pub(crate) struct StreamTruncatedError {
 pub(crate) struct BufferedStreamError {
     message: &'static str,
     source: Option<anyhow::Error>,
+    eof: Option<StreamEofDiagnostics>,
 }
 
 impl StreamDiagnostics {
@@ -94,6 +114,34 @@ impl StreamDiagnostics {
             source,
         }
     }
+
+    pub(super) fn eof(
+        &self,
+        attempt: usize,
+        decoder_error: Option<String>,
+        event_types: Vec<String>,
+        events_decoded: usize,
+        context_usage_percentage: Option<f64>,
+    ) -> StreamEofDiagnostics {
+        let now = Instant::now();
+        StreamEofDiagnostics {
+            stream_id: self.stream_id,
+            attempt,
+            http_version: self.response.http_version,
+            content_length: self.response.content_length,
+            transfer_encoding: self.response.transfer_encoding.clone(),
+            connection: self.response.connection.clone(),
+            aws_request_id: self.response.aws_request_id.clone(),
+            elapsed: now.duration_since(self.started_at),
+            idle: now.duration_since(self.last_read_at),
+            chunks_read: self.chunks_read,
+            bytes_read: self.bytes_read,
+            decoder_error,
+            event_types,
+            events_decoded,
+            context_usage_percentage,
+        }
+    }
 }
 
 impl ResponseMetadata {
@@ -137,6 +185,40 @@ impl StreamReadError {
     }
 }
 
+impl StreamEofDiagnostics {
+    pub(crate) fn log(&self, will_retry: bool) {
+        macro_rules! log_eof {
+            ($level:path) => {
+                tracing::event!(
+                    $level,
+                    stream_id = %self.stream_id,
+                    attempt = self.attempt,
+                    http_version = ?self.http_version,
+                    content_length = ?self.content_length,
+                    transfer_encoding = ?self.transfer_encoding,
+                    connection = ?self.connection,
+                    aws_request_id = ?self.aws_request_id,
+                    elapsed_ms = ?self.elapsed.as_millis(),
+                    idle_ms = ?self.idle.as_millis(),
+                    chunks_read = self.chunks_read,
+                    bytes_read = self.bytes_read,
+                    decoder_error = ?self.decoder_error,
+                    event_types = ?self.event_types,
+                    events_decoded = self.events_decoded,
+                    context_usage_percentage = ?self.context_usage_percentage,
+                    will_retry,
+                    "Kiro 上游响应在首个安全事件前 EOF"
+                );
+            };
+        }
+        if will_retry {
+            log_eof!(tracing::Level::WARN);
+        } else {
+            log_eof!(tracing::Level::ERROR);
+        }
+    }
+}
+
 impl StreamTruncatedError {
     pub(super) fn new(source: ParseError) -> Self {
         Self { source }
@@ -145,7 +227,20 @@ impl StreamTruncatedError {
 
 impl BufferedStreamError {
     pub(super) fn new(message: &'static str, source: Option<anyhow::Error>) -> Self {
-        Self { message, source }
+        Self {
+            message,
+            source,
+            eof: None,
+        }
+    }
+
+    pub(super) fn with_eof_diagnostic(mut self, diagnostic: StreamEofDiagnostics) -> Self {
+        self.eof = Some(diagnostic);
+        self
+    }
+
+    pub(crate) fn eof_diagnostic(&self) -> Option<&StreamEofDiagnostics> {
+        self.eof.as_ref()
     }
 }
 

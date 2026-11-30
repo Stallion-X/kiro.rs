@@ -58,6 +58,14 @@ fn record_stream_error(target: &mut Option<String>, message: impl Into<String>) 
 }
 
 fn log_stream_read_error(error: &Error) {
+    if let Some(diagnostic) = error
+        .downcast_ref::<crate::kiro::stream_response::BufferedStreamError>()
+        .and_then(|error| error.eof_diagnostic())
+    {
+        diagnostic.log(false);
+        return;
+    }
+
     let Some(diagnostic) = error.chain().find_map(|source| {
         source.downcast_ref::<crate::kiro::stream_response::StreamReadError>()
     })
@@ -484,7 +492,6 @@ pub async fn post_messages(
         profile_arn: None,
         additional_model_request_fields: conversion_result.additional_model_request_fields,
     };
-
     let request_body = match SerializedKiroRequest::new(kiro_request) {
         Ok(body) => body,
         Err(e) => {
@@ -777,7 +784,6 @@ async fn handle_non_stream_request(
         Ok(resp) => resp,
         Err(e) => return map_provider_error(e),
     };
-
     // 读取响应体
     let body_bytes = match response.bytes().await {
         Ok(bytes) => bytes,
@@ -833,6 +839,12 @@ async fn handle_non_stream_request(
                             }
                             Event::Metering(()) => {
                                 completion_signal_seen = true;
+                            }
+                            Event::Metadata(metadata) => {
+                                completion_signal_seen = true;
+                                if let Some(error) = metadata.refusal_error() {
+                                    record_stream_error(&mut stream_error, error);
+                                }
                             }
                             Event::ContextUsage(context_usage) => {
                                 completion_signal_seen = true;
@@ -896,7 +908,8 @@ async fn handle_non_stream_request(
         }
     }
 
-    if let Err(e) = decoder.finish() {
+    let decode_error = decoder.finish().err();
+    if let Some(e) = decode_error {
         record_truncated_response(&truncation_state, &truncated_content, &truncated_tool_calls);
         record_stream_error(
             &mut stream_error,
@@ -1199,6 +1212,63 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn metadata_only_completion_finishes_without_error_or_fake_content() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "claude-sonnet-5-5",
+            1,
+            false,
+            std::collections::HashMap::new(),
+        );
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_kiro_event(&Event::Metadata(
+            Default::default(),
+        )));
+        events.extend(ctx.generate_final_events());
+        let wire = events
+            .iter()
+            .map(SseEvent::to_sse_string)
+            .collect::<String>();
+
+        assert!(ctx.completion_seen());
+        assert!(wire.contains("event: message_stop"));
+        assert!(!wire.contains("event: error"));
+        assert!(!wire.contains("content_block_delta"));
+    }
+
+    #[test]
+    fn metadata_refusal_emits_error_instead_of_empty_success() {
+        let metadata: crate::kiro::model::events::MetadataEvent = serde_json::from_value(
+            serde_json::json!({
+                "stopReason": "CONTENT_FILTERED",
+                "stopDetails": {
+                    "refusal": {
+                        "category": "REASONING_EXTRACTION",
+                        "explanation": "The selected model cannot continue this conversation."
+                    }
+                }
+            }),
+        )
+        .expect("metadata refusal should deserialize");
+        let mut ctx = StreamContext::new_with_thinking(
+            "claude-sonnet-5-5",
+            1,
+            false,
+            std::collections::HashMap::new(),
+        );
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_kiro_event(&Event::Metadata(metadata)));
+        events.extend(ctx.generate_final_events());
+        let wire = events
+            .iter()
+            .map(SseEvent::to_sse_string)
+            .collect::<String>();
+
+        assert!(wire.contains("event: error"));
+        assert!(wire.contains("CONTENT_FILTERED/REASONING_EXTRACTION"));
+        assert!(!wire.contains("event: message_stop"));
+    }
 
     #[test]
     fn test_non_stream_error_preserves_first_failure() {

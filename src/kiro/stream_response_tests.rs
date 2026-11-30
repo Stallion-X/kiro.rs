@@ -70,6 +70,47 @@ fn redacted_reasoning_frame(data: &str) -> Vec<u8> {
     )
 }
 
+fn metadata_only_frame() -> Vec<u8> {
+    [
+        event_stream_frame(
+            &[(":message-type", "event"), (":event-type", "meteringEvent")],
+            "{}",
+        ),
+        event_stream_frame(
+            &[
+                (":message-type", "event"),
+                (":event-type", "contextUsageEvent"),
+            ],
+            r#"{"contextUsagePercentage":67.0}"#,
+        ),
+    ]
+    .concat()
+}
+
+fn completion_metadata_frame() -> Vec<u8> {
+    [
+        event_stream_frame(
+            &[(":message-type", "event"), (":event-type", "metadataEvent")],
+            r#"{"stopReason":"end_turn","tokenUsage":{"outputTokens":0}}"#,
+        ),
+        event_stream_frame(
+            &[
+                (":message-type", "event"),
+                (":event-type", "contextUsageEvent"),
+            ],
+            r#"{"contextUsagePercentage":30.57}"#,
+        ),
+    ]
+    .concat()
+}
+
+fn reasoning_extraction_frame() -> Vec<u8> {
+    event_stream_frame(
+        &[(":message-type", "event"), (":event-type", "metadataEvent")],
+        r#"{"stopReason":"CONTENT_FILTERED","stopDetails":{"refusal":{"category":"REASONING_EXTRACTION","explanation":"The selected model cannot continue this conversation."}}}"#,
+    )
+}
+
 async fn response_server<B>(body: B) -> (String, tokio::task::JoinHandle<()>)
 where
     B: Fn(usize) -> Vec<u8> + Clone + Send + Sync + 'static,
@@ -507,6 +548,105 @@ async fn repeated_transient_exception_is_exposed_after_three_attempts() {
 }
 
 #[tokio::test]
+async fn metadata_completion_is_exposed_without_retry() {
+    // Given: Kiro completes a turn with metadata and context events but no content.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let server_attempts = attempts.clone();
+    let expected = completion_metadata_frame();
+    let body = expected.clone();
+    let (url, server) = response_server(move |_| {
+        server_attempts.fetch_add(1, Ordering::SeqCst);
+        body.clone()
+    })
+    .await;
+    let initial = reqwest::get(url.clone())
+        .await
+        .expect("initial response should arrive");
+    let retry_url = url.clone();
+    let response =
+        KiroStreamResponse::with_retry_request(initial, move || reqwest::get(retry_url.clone()));
+
+    // When: the completion witness reaches the startup probe.
+    let actual = collect(response)
+        .await
+        .expect("a witnessed empty completion must reach the SSE converter");
+    server.abort();
+
+    // Then: the original frames are replayed once without fallback or a fabricated output event.
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn metadata_refusal_is_exposed_without_retry() {
+    // Given: Kiro explicitly refuses the conversation instead of producing content.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let server_attempts = attempts.clone();
+    let expected = reasoning_extraction_frame();
+    let body = expected.clone();
+    let (url, server) = response_server(move |_| {
+        server_attempts.fetch_add(1, Ordering::SeqCst);
+        body.clone()
+    })
+    .await;
+    let initial = reqwest::get(url.clone())
+        .await
+        .expect("initial response should arrive");
+    let retry_url = url.clone();
+    let response =
+        KiroStreamResponse::with_retry_request(initial, move || reqwest::get(retry_url.clone()));
+
+    // When: the refusal reaches the startup probe.
+    let actual = collect(response)
+        .await
+        .expect("the explicit refusal must reach the SSE converter");
+    server.abort();
+
+    // Then: the refusal is surfaced without an internal model or reasoning downgrade.
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn metadata_only_eof_records_event_diagnostics_without_retry() {
+    // Given: every response contains complete metering and context events but no model output.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let server_attempts = attempts.clone();
+    let (url, server) = response_server(move |_| {
+        server_attempts.fetch_add(1, Ordering::SeqCst);
+        metadata_only_frame()
+    })
+    .await;
+    let initial = reqwest::get(url.clone())
+        .await
+        .expect("initial response should arrive");
+    let retry_url = url.clone();
+    let response =
+        KiroStreamResponse::with_retry_request(initial, move || reqwest::get(retry_url.clone()));
+
+    // When: the stream ends without a model output event.
+    let error = collect(response)
+        .await
+        .expect_err("metadata-only EOF must remain an error");
+    server.abort();
+
+    // Then: the diagnostic identifies the received events without logging user content.
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(error.to_string().contains("first safe model output"));
+    let diagnostic = error
+        .downcast_ref::<BufferedStreamError>()
+        .and_then(|error| error.eof_diagnostic())
+        .expect("EOF diagnostics should be preserved");
+    assert_eq!(
+        diagnostic.event_types,
+        ["meteringEvent", "contextUsageEvent"]
+    );
+    assert_eq!(diagnostic.events_decoded, 2);
+    assert_eq!(diagnostic.context_usage_percentage, Some(67.0));
+    assert!(diagnostic.decoder_error.is_none());
+}
+
+#[tokio::test]
 async fn empty_stream_is_retried_then_reported_as_an_error() {
     // Given: all upstream attempts end cleanly without any EventStream event.
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -532,6 +672,58 @@ async fn empty_stream_is_retried_then_reported_as_an_error() {
     // Then: the retry budget is used and EOF remains visible.
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
     assert!(error.to_string().contains("before its first event"));
+    let diagnostic = error
+        .downcast_ref::<BufferedStreamError>()
+        .and_then(|error| error.eof_diagnostic())
+        .expect("EOF diagnostics should be preserved");
+    assert_eq!(diagnostic.attempt, 3);
+    assert_eq!(diagnostic.content_length, Some(0));
+    assert_eq!(diagnostic.bytes_read, 0);
+    assert_eq!(diagnostic.chunks_read, 0);
+    assert_eq!(diagnostic.http_version, reqwest::Version::HTTP_11);
+    assert!(!diagnostic.stream_id.is_nil());
+    assert!(diagnostic.decoder_error.is_none());
+    assert!(diagnostic.event_types.is_empty());
+    assert_eq!(diagnostic.events_decoded, 0);
+}
+
+#[tokio::test]
+async fn incomplete_first_frame_preserves_eof_diagnostics() {
+    // Given: complete metadata followed by a partial frame.
+    let frame = assistant_frame();
+    let partial_length = 12;
+    let body_length = metadata_only_frame().len() + partial_length;
+    let (url, server) = response_server(move |_| {
+        [metadata_only_frame(), frame[..partial_length].to_vec()].concat()
+    })
+    .await;
+    let initial = reqwest::get(url.clone())
+        .await
+        .expect("initial response should arrive");
+    let retry_url = url.clone();
+    let response =
+        KiroStreamResponse::with_retry_request(initial, move || reqwest::get(retry_url.clone()));
+
+    // When: the transport reaches EOF but the decoder still has an incomplete frame.
+    let error = collect(response)
+        .await
+        .expect_err("an incomplete first frame must not look like a clean empty stream");
+    server.abort();
+
+    // Then: the final error retains both response metadata and the decoder failure.
+    let diagnostic = error
+        .downcast_ref::<BufferedStreamError>()
+        .and_then(|error| error.eof_diagnostic())
+        .expect("EOF diagnostics should be preserved");
+    assert_eq!(diagnostic.attempt, 3);
+    assert_eq!(diagnostic.content_length, Some(body_length as u64));
+    assert_eq!(diagnostic.bytes_read, body_length);
+    assert!(diagnostic.chunks_read > 0);
+    assert!(diagnostic.decoder_error.is_some());
+    assert_eq!(diagnostic.events_decoded, 2);
+    assert!(error.chain().any(|source| {
+        source.downcast_ref::<StreamTruncatedError>().is_some()
+    }));
 }
 
 #[tokio::test]

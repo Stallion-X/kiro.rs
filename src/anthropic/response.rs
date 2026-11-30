@@ -81,6 +81,7 @@ pub(crate) fn aggregate_content(
             }
             Event::AssistantResponse(_)
             | Event::Metering(_)
+            | Event::Metadata(_)
             | Event::ContextUsage(_)
             | Event::Unknown {}
             | Event::Error { .. }
