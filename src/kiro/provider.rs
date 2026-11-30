@@ -239,6 +239,7 @@ impl KiroProvider {
             None,
         )
         .await
+        .map(|(response, _)| response)
     }
 
     /// 发送流式 API 请求
@@ -250,12 +251,13 @@ impl KiroProvider {
         let retry_budget = Arc::new(Mutex::new(StreamRetryBudget::new(
             self.token_manager.total_count(),
         )));
-        let response = self
+        let (response, strip_reasoning) = self
             .call_api_stream_attempt(request_body, fallback_request_body, retry_budget.clone())
             .await?;
         Ok(crate::kiro::stream_response::KiroStreamResponse::new(
             self.clone(),
             response,
+            strip_reasoning,
             request_body,
             fallback_request_body,
             retry_budget,
@@ -267,7 +269,7 @@ impl KiroProvider {
         request_body: &str,
         fallback_request_body: Option<&str>,
         retry_budget: SharedStreamRetryBudget,
-    ) -> anyhow::Result<reqwest::Response> {
+    ) -> anyhow::Result<(reqwest::Response, bool)> {
         self.call_api_with_retry(
             request_body,
             fallback_request_body,
@@ -473,7 +475,7 @@ impl KiroProvider {
         is_stream: bool,
         retry_limit: usize,
         retry_budget: Option<&SharedStreamRetryBudget>,
-    ) -> anyhow::Result<reqwest::Response> {
+    ) -> anyhow::Result<(reqwest::Response, bool)> {
         let total_credentials = self.token_manager.total_count();
         let max_retries = (total_credentials * MAX_RETRIES_PER_CREDENTIAL)
             .min(MAX_TOTAL_RETRIES)
@@ -597,7 +599,7 @@ impl KiroProvider {
             // 成功响应
             if status.is_success() {
                 self.token_manager.report_success(ctx.id);
-                return Ok(response);
+                return Ok((response, fallback_used));
             }
 
             // 失败响应：读取 body 用于日志/错误信息
@@ -843,6 +845,62 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    fn assistant_frame() -> Vec<u8> {
+        let headers = [
+            (":message-type", "event"),
+            (":event-type", "assistantResponseEvent"),
+        ];
+        let payload = r#"{"content":"recovered"}"#;
+        let mut encoded_headers = Vec::new();
+        for (name, value) in headers {
+            encoded_headers.push(name.len() as u8);
+            encoded_headers.extend_from_slice(name.as_bytes());
+            encoded_headers.push(7);
+            encoded_headers.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            encoded_headers.extend_from_slice(value.as_bytes());
+        }
+        let total_length = 16 + encoded_headers.len() + payload.len();
+        let mut frame = Vec::with_capacity(total_length);
+        frame.extend_from_slice(&(total_length as u32).to_be_bytes());
+        frame.extend_from_slice(&(encoded_headers.len() as u32).to_be_bytes());
+        let prelude_crc = crate::kiro::parser::crc::crc32(&frame);
+        frame.extend_from_slice(&prelude_crc.to_be_bytes());
+        frame.extend_from_slice(&encoded_headers);
+        frame.extend_from_slice(payload.as_bytes());
+        let message_crc = crate::kiro::parser::crc::crc32(&frame);
+        frame.extend_from_slice(&message_crc.to_be_bytes());
+        frame
+    }
+
+    async fn read_request_body(socket: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let count = socket.read(&mut buffer).await.expect("request should be readable");
+            if count == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..count]);
+            if let Some(headers_end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                let body_start = headers_end + 4;
+                let headers = String::from_utf8_lossy(&request[..headers_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if request.len() >= body_start + content_length {
+                    return String::from_utf8_lossy(&request[body_start..]).into_owned();
+                }
+            }
+        }
+        String::new()
+    }
+
     #[test]
     fn stream_retry_budget_limits_each_credential_and_total() {
         // Given: three credentials share one downstream streaming request budget.
@@ -949,5 +1007,118 @@ mod tests {
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             "THINKING_SIGNATURE_INVALID",
         ));
+    }
+
+    #[tokio::test]
+    async fn stream_restart_retains_http_reasoning_fallback() -> anyhow::Result<()> {
+        // Given: primary is rejected, stripped gets an empty stream, and a retry has content.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for attempt in 0..3 {
+                let (mut socket, _) = listener.accept().await.expect("client should connect");
+                bodies.push(read_request_body(&mut socket).await);
+                let (status, body) = match attempt {
+                    0 => (
+                        "400 Bad Request",
+                        br#"{"code":"THINKING_SIGNATURE_INVALID"}"#.to_vec(),
+                    ),
+                    1 => ("200 OK", Vec::new()),
+                    _ => ("200 OK", assistant_frame()),
+                };
+                let headers = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(headers.as_bytes()).await?;
+                socket.write_all(&body).await?;
+            }
+            anyhow::Ok(bodies)
+        });
+
+        struct TestEndpoint(String);
+        impl crate::kiro::endpoint::KiroEndpoint for TestEndpoint {
+            fn name(&self) -> &'static str {
+                "test"
+            }
+
+            fn api_url(&self, _ctx: &crate::kiro::endpoint::RequestContext<'_>) -> String {
+                self.0.clone()
+            }
+
+            fn mcp_url(&self, _ctx: &crate::kiro::endpoint::RequestContext<'_>) -> String {
+                self.0.clone()
+            }
+
+            fn decorate_api(
+                &self,
+                request: reqwest::RequestBuilder,
+                _ctx: &crate::kiro::endpoint::RequestContext<'_>,
+            ) -> reqwest::RequestBuilder {
+                request
+            }
+
+            fn decorate_mcp(
+                &self,
+                request: reqwest::RequestBuilder,
+                _ctx: &crate::kiro::endpoint::RequestContext<'_>,
+            ) -> reqwest::RequestBuilder {
+                request
+            }
+
+            fn transform_api_body(
+                &self,
+                body: &str,
+                _ctx: &crate::kiro::endpoint::RequestContext<'_>,
+            ) -> String {
+                body.to_owned()
+            }
+        }
+
+        let credentials = crate::kiro::model::credentials::KiroCredentials {
+            kiro_api_key: Some("ksk_test_key".to_owned()),
+            auth_method: Some("api_key".to_owned()),
+            machine_id: Some("test-machine".to_owned()),
+            endpoint: Some("test".to_owned()),
+            ..Default::default()
+        };
+        let token_manager = std::sync::Arc::new(
+            crate::kiro::token_manager::MultiTokenManager::new(
+                crate::model::config::Config::default(),
+                vec![credentials],
+                None,
+                None,
+                false,
+            )?,
+        );
+        let endpoints: std::collections::HashMap<
+            String,
+            std::sync::Arc<dyn crate::kiro::endpoint::KiroEndpoint>,
+        > = std::collections::HashMap::from([(
+            "test".to_owned(),
+            std::sync::Arc::new(TestEndpoint(url))
+                as std::sync::Arc<dyn crate::kiro::endpoint::KiroEndpoint>,
+        )]);
+        let provider = std::sync::Arc::new(KiroProvider::with_proxy(
+            token_manager,
+            None,
+            endpoints,
+            "test".to_owned(),
+        ));
+
+        // When: an HTTP fallback is followed by an ordinary stream-start retry.
+        let response = provider.call_api_stream("primary", Some("fallback")).await?;
+        let mut stream = response.bytes_stream();
+        let mut actual = Vec::new();
+        while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+            actual.extend_from_slice(&chunk?);
+        }
+        let bodies = server.await??;
+
+        // Then: the retry never returns to the rejected primary request body.
+        assert_eq!(bodies, ["primary", "fallback", "fallback"]);
+        assert_eq!(actual, assistant_frame());
+        Ok(())
     }
 }

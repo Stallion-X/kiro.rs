@@ -732,6 +732,14 @@ impl StreamContext {
                 self.completion_signal_seen = true;
                 Vec::new()
             }
+            Event::Metadata(metadata) => {
+                self.completion_signal_seen = true;
+                if let Some(error) = metadata.refusal_error() {
+                    tracing::warn!(%error, "Kiro 拒绝继续当前会话");
+                    self.set_stream_error(error);
+                }
+                Vec::new()
+            }
             Event::Error {
                 error_code,
                 error_message,
