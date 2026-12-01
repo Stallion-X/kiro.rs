@@ -548,7 +548,7 @@ async fn repeated_transient_exception_is_exposed_after_three_attempts() {
 }
 
 #[tokio::test]
-async fn metadata_completion_is_exposed_without_retry() {
+async fn metadata_only_completion_is_not_safe_model_output() {
     // Given: Kiro completes a turn with metadata and context events but no content.
     let attempts = Arc::new(AtomicUsize::new(0));
     let server_attempts = attempts.clone();
@@ -566,15 +566,15 @@ async fn metadata_completion_is_exposed_without_retry() {
     let response =
         KiroStreamResponse::with_retry_request(initial, move || reqwest::get(retry_url.clone()));
 
-    // When: the completion witness reaches the startup probe.
-    let actual = collect(response)
+    // When: the completion witness reaches the startup probe without any model output.
+    let error = collect(response)
         .await
-        .expect("a witnessed empty completion must reach the SSE converter");
+        .expect_err("metadata alone must not count as safe model output");
     server.abort();
 
-    // Then: the original frames are replayed once without fallback or a fabricated output event.
+    // Then: the empty completion is rejected instead of opening the probe.
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(actual, expected);
+    assert!(error.to_string().contains("first safe model output"));
 }
 
 #[tokio::test]
@@ -597,14 +597,14 @@ async fn metadata_refusal_is_exposed_without_retry() {
         KiroStreamResponse::with_retry_request(initial, move || reqwest::get(retry_url.clone()));
 
     // When: the refusal reaches the startup probe.
-    let actual = collect(response)
+    let error = collect(response)
         .await
-        .expect("the explicit refusal must reach the SSE converter");
+        .expect_err("the explicit refusal must be returned without replaying a prefix");
     server.abort();
 
     // Then: the refusal is surfaced without an internal model or reasoning downgrade.
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(actual, expected);
+    assert!(error.to_string().contains("CONTENT_FILTERED/REASONING_EXTRACTION"));
 }
 
 #[tokio::test]

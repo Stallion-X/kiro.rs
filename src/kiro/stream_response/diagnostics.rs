@@ -66,7 +66,7 @@ pub(crate) struct StreamTruncatedError {
 
 #[derive(Debug)]
 pub(crate) struct BufferedStreamError {
-    message: &'static str,
+    message: String,
     source: Option<anyhow::Error>,
     eof: Option<StreamEofDiagnostics>,
 }
@@ -226,9 +226,9 @@ impl StreamTruncatedError {
 }
 
 impl BufferedStreamError {
-    pub(super) fn new(message: &'static str, source: Option<anyhow::Error>) -> Self {
+    pub(super) fn new(message: impl Into<String>, source: Option<anyhow::Error>) -> Self {
         Self {
-            message,
+            message: message.into(),
             source,
             eof: None,
         }
@@ -274,7 +274,7 @@ impl Error for StreamTruncatedError {
 
 impl fmt::Display for BufferedStreamError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.message)?;
+        formatter.write_str(&self.message)?;
         if let Some(source) = &self.source {
             write!(formatter, ": {source:#}")?;
         }

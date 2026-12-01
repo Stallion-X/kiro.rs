@@ -68,6 +68,7 @@ enum ProbeDecision {
     Continue,
     Ready,
     Retry(ProbeRetryReason),
+    Refusal(String),
 }
 
 #[derive(Clone, Copy)]
@@ -145,13 +146,18 @@ impl ProbeState {
                 self.unsigned_reasoning_seen = true;
                 continue;
             }
-            if self.unsigned_reasoning_seen && is_terminal_start_event(&event) {
+            if let Event::Metadata(metadata) = &event
+                && let Some(error) = metadata.refusal_error()
+            {
+                return Ok(ProbeDecision::Refusal(error));
+            }
+            if self.unsigned_reasoning_seen && is_output_transition_event(&event) {
                 return Ok(ProbeDecision::Retry(ProbeRetryReason::UnsignedReasoning));
             }
             if is_retryable_start_event(&event) {
                 return Ok(ProbeDecision::Retry(ProbeRetryReason::TransientUpstream));
             }
-            if is_terminal_start_event(&event) {
+            if is_safe_output_start_event(&event) {
                 return Ok(ProbeDecision::Ready);
             }
         }
@@ -290,6 +296,12 @@ impl KiroStreamResponse {
                             match probe.push(chunk) {
                                 Ok(ProbeDecision::Continue) => {
                                     state.mode = StreamMode::Probe(probe)
+                                }
+                                Ok(ProbeDecision::Refusal(message)) => {
+                                    return Some((
+                                        Err(BufferedStreamError::new(message, None).into()),
+                                        state,
+                                    ));
                                 }
                                 Ok(ProbeDecision::Ready) => state.mode = probe.into_replay(),
                                 Ok(ProbeDecision::Retry(reason))
@@ -444,15 +456,29 @@ fn is_exact_transient_message(payload: &str) -> bool {
         .is_some_and(|message| message == TRANSIENT_UPSTREAM_ERROR)
 }
 
-fn is_terminal_start_event(event: &Event) -> bool {
+fn is_output_transition_event(event: &Event) -> bool {
     matches!(
         event,
         Event::AssistantResponse(_)
             | Event::ToolUse(_)
             | Event::Metadata(_)
+            | Event::Metering(_)
+            | Event::ContextUsage(_)
             | Event::Error { .. }
             | Event::Exception { .. }
     )
+}
+
+fn is_safe_output_start_event(event: &Event) -> bool {
+    match event {
+        Event::AssistantResponse(response) => !response.content.is_empty(),
+        Event::ToolUse(_) | Event::Error { .. } | Event::Exception { .. } => true,
+        Event::Metadata(_)
+        | Event::Metering(_)
+        | Event::ContextUsage(_)
+        | Event::ReasoningContent(_)
+        | Event::Unknown {} => false,
+    }
 }
 
 #[cfg(test)]

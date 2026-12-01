@@ -503,6 +503,8 @@ use super::converter::get_context_window_size;
 use super::truncation::{TruncationState, record_truncated_response};
 
 /// 流处理上下文
+const MAX_PENDING_REASONING_BYTES: usize = 1024 * 1024;
+
 pub struct StreamContext {
     /// SSE 状态管理器
     pub state_manager: SseStateManager,
@@ -539,6 +541,8 @@ pub struct StreamContext {
     pub reasoning_block_open: bool,
     /// reasoning 块末尾 payload 带的 signature，暂存到关闭块时随 signature_delta 发出
     pub pending_reasoning_signature: Option<String>,
+    /// 原生 reasoning 在签名验证前暂存的文本，绝不提前下发
+    pending_reasoning_text: String,
     /// 上游流或协议转换失败时发送给客户端的终止错误
     stream_error: Option<String>,
     /// 是否已经进入不可恢复的流错误状态
@@ -576,6 +580,7 @@ impl StreamContext {
             strip_thinking_leading_newline: false,
             reasoning_block_open: false,
             pending_reasoning_signature: None,
+            pending_reasoning_text: String::new(),
             stream_error: None,
             stream_failed: false,
             completion_signal_seen: false,
@@ -710,6 +715,10 @@ impl StreamContext {
                 events
             }
             Event::ContextUsage(context_usage) => {
+                let events = self.close_reasoning_if_open();
+                if self.stream_failed {
+                    return events;
+                }
                 self.completion_signal_seen = true;
                 // 从上下文使用百分比计算实际的 input_tokens
                 let window_size = get_context_window_size(&self.model);
@@ -726,32 +735,50 @@ impl StreamContext {
                     context_usage.context_usage_percentage,
                     actual_input_tokens
                 );
-                Vec::new()
+                events
             }
             Event::Metering(()) => {
+                let events = self.close_reasoning_if_open();
+                if self.stream_failed {
+                    return events;
+                }
                 self.completion_signal_seen = true;
-                Vec::new()
+                events
             }
             Event::Metadata(metadata) => {
-                self.completion_signal_seen = true;
                 if let Some(error) = metadata.refusal_error() {
+                    self.discard_pending_reasoning();
                     tracing::warn!(%error, "Kiro 拒绝继续当前会话");
                     self.set_stream_error(error);
+                    return Vec::new();
                 }
-                Vec::new()
+                let events = self.close_reasoning_if_open();
+                if self.stream_failed {
+                    return events;
+                }
+                self.completion_signal_seen = true;
+                events
             }
             Event::Error {
                 error_code,
                 error_message,
             } => {
+                let events = self.close_reasoning_if_open();
+                if self.stream_failed {
+                    return events;
+                }
                 tracing::error!("收到错误事件: {} - {}", error_code, error_message);
                 self.set_stream_error(format!("Kiro error {error_code}: {error_message}"));
-                Vec::new()
+                events
             }
             Event::Exception {
                 exception_type,
                 message,
             } => {
+                let events = self.close_reasoning_if_open();
+                if self.stream_failed {
+                    return events;
+                }
                 // 处理 ContentLengthExceededException
                 if exception_type == "ContentLengthExceededException" {
                     self.state_manager.set_stop_reason("max_tokens");
@@ -759,7 +786,7 @@ impl StreamContext {
                     self.set_stream_error(format!("Kiro exception {exception_type}: {message}"));
                 }
                 tracing::warn!("收到异常事件: {} - {}", exception_type, message);
-                Vec::new()
+                events
             }
             _ => Vec::new(),
         };
@@ -778,12 +805,19 @@ impl StreamContext {
         &mut self,
         reasoning: &crate::kiro::model::events::ReasoningContentEvent,
     ) -> Vec<SseEvent> {
+        let mut events = self.flush_text_before_native_reasoning();
+        if self.stream_failed {
+            return events;
+        }
         if let Some(data) = reasoning
             .redacted_content
             .as_ref()
             .filter(|value| !value.is_empty())
         {
-            let mut events = self.close_reasoning_if_open();
+            events.extend(self.close_reasoning_if_open());
+            if self.stream_failed {
+                return events;
+            }
             let index = self.state_manager.next_block_index();
             events.extend(self.state_manager.handle_content_block_start(
                 index,
@@ -803,47 +837,71 @@ impl StreamContext {
             return events;
         }
 
-        let mut events = Vec::new();
-
         if !self.reasoning_block_open {
-            let index = self.state_manager.next_block_index();
-            self.thinking_block_index = Some(index);
             self.reasoning_block_open = true;
-            events.extend(self.state_manager.handle_content_block_start(
-                index,
-                "thinking",
-                json!({
-                    "type": "content_block_start",
-                    "index": index,
-                    "content_block": { "type": "thinking", "thinking": "", "signature": "" }
-                }),
-            ));
+            self.thinking_block_index = None;
         }
-
-        let index = match self.thinking_block_index {
-            Some(i) => i,
-            None => return events,
-        };
 
         if !reasoning.text.is_empty() {
-            self.output_tokens += estimate_tokens(&reasoning.text);
-            if let Some(delta_event) = self.state_manager.handle_content_block_delta(
-                index,
-                json!({
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": { "type": "thinking_delta", "thinking": reasoning.text }
-                }),
-            ) {
-                events.push(delta_event);
+            let target_len = self.pending_reasoning_text.len() + reasoning.text.len();
+            if target_len > MAX_PENDING_REASONING_BYTES {
+                self.discard_pending_reasoning();
+                self.set_stream_error(
+                    "Kiro reasoning stream exceeded 1 MiB before its signature",
+                );
+                return events;
             }
+            if self.pending_reasoning_text.capacity() < target_len {
+                self.pending_reasoning_text
+                    .reserve_exact(target_len - self.pending_reasoning_text.len());
+            }
+            self.output_tokens += estimate_tokens(&reasoning.text);
+            self.pending_reasoning_text.push_str(&reasoning.text);
         }
 
-        if let Some(sig) = &reasoning.signature {
+        if let Some(sig) = reasoning
+            .signature
+            .as_ref()
+            .filter(|signature| !signature.trim().is_empty())
+        {
             self.pending_reasoning_signature = Some(sig.clone());
+            events.extend(self.close_reasoning_if_open());
         }
 
         events
+    }
+
+    fn flush_text_before_native_reasoning(&mut self) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        if self.in_thinking_block {
+            self.set_stream_error("Kiro mixed legacy and native reasoning streams");
+            return events;
+        }
+        if !self.thinking_buffer.is_empty() {
+            let buffered = std::mem::take(&mut self.thinking_buffer);
+            events.extend(self.create_text_delta_events(&buffered));
+        }
+        if let Some(index) = self.text_block_index.take()
+            && let Some(stop_event) = self.state_manager.handle_content_block_stop(index)
+        {
+            events.push(stop_event);
+        }
+        events
+    }
+
+    fn discard_pending_reasoning(&mut self) {
+        self.pending_reasoning_text.clear();
+        self.pending_reasoning_signature = None;
+        self.reasoning_block_open = false;
+        self.thinking_block_index = None;
+    }
+
+    pub fn has_unsigned_native_reasoning(&self) -> bool {
+        self.reasoning_block_open
+            && self
+                .pending_reasoning_signature
+                .as_deref()
+                .is_none_or(|signature| signature.trim().is_empty())
     }
 
     /// 切到 text/tool_use 或流结束前关闭 reasoning 块：先发 signature_delta（Anthropic 规范要求紧接 stop 前），再发 content_block_stop
@@ -851,26 +909,32 @@ impl StreamContext {
         if !self.reasoning_block_open {
             return Vec::new();
         }
-        let index = match self.thinking_block_index {
-            Some(i) => i,
-            None => {
-                self.reasoning_block_open = false;
-                return Vec::new();
-            }
-        };
-
-        let mut events = Vec::new();
-
         let Some(signature) = self
             .pending_reasoning_signature
             .take()
             .filter(|signature| !signature.trim().is_empty())
         else {
+            self.discard_pending_reasoning();
             self.set_stream_error("Kiro reasoning stream ended without a signature");
-            self.reasoning_block_open = false;
-            self.thinking_block_index = None;
             return Vec::new();
         };
+        let index = self.state_manager.next_block_index();
+        self.thinking_block_index = Some(index);
+        let mut events = self.state_manager.handle_content_block_start(
+            index,
+            "thinking",
+            json!({
+                "type": "content_block_start",
+                "index": index,
+                "content_block": { "type": "thinking", "thinking": "", "signature": "" }
+            }),
+        );
+        if !self.pending_reasoning_text.is_empty() {
+            events.push(
+                self.create_thinking_delta_event(index, &self.pending_reasoning_text),
+            );
+            self.pending_reasoning_text.clear();
+        }
         if let Some(delta_event) = self.state_manager.handle_content_block_delta(
             index,
             json!({
@@ -1543,6 +1607,43 @@ mod tests {
         assert_eq!(events[0].event, "error");
         assert_eq!(events[0].data["error"]["type"], "api_error");
         assert!(!events[0].data.to_string().contains("signature_delta"));
+    }
+
+    #[test]
+    fn unsigned_reasoning_is_buffered_and_bounded() {
+        let mut ctx = StreamContext::new_with_thinking("claude-opus-5", 1, true, HashMap::new());
+        let secret = "invisible reasoning".to_string();
+        let unsigned = Event::ReasoningContent(crate::kiro::model::events::ReasoningContentEvent {
+            text: secret.clone(),
+            signature: None,
+            redacted_content: None,
+        });
+        assert!(ctx.process_kiro_event(&unsigned).is_empty());
+        let events = ctx.generate_final_events();
+        assert_eq!(events.len(), 1);
+        assert!(!events[0].data.to_string().contains(&secret));
+
+        let mut ctx = StreamContext::new_with_thinking("claude-opus-5", 1, true, HashMap::new());
+        for text in ["x".repeat(768 * 1024), "y".to_string()] {
+            let event = Event::ReasoningContent(crate::kiro::model::events::ReasoningContentEvent {
+                text,
+                signature: None,
+                redacted_content: None,
+            });
+            assert!(ctx.process_kiro_event(&event).is_empty());
+        }
+        assert!(ctx.pending_reasoning_text.capacity() <= MAX_PENDING_REASONING_BYTES);
+
+        let mut ctx = StreamContext::new_with_thinking("claude-opus-5", 1, true, HashMap::new());
+        let oversized = Event::ReasoningContent(crate::kiro::model::events::ReasoningContentEvent {
+            text: "x".repeat(MAX_PENDING_REASONING_BYTES + 1),
+            signature: None,
+            redacted_content: None,
+        });
+        let events = ctx.process_kiro_event(&oversized);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "error");
+        assert!(events[0].data.to_string().contains("exceeded 1 MiB"));
     }
 
     #[test]
