@@ -689,12 +689,14 @@ fn create_sse_stream(
                         }
                         Some(Err(e)) => {
                             log_stream_read_error(&e);
+                            let signature_failure_pending = ctx.has_unsigned_native_reasoning();
                             if e
                                 .downcast_ref::<crate::kiro::stream_response::BufferedStreamError>()
                                 .is_some()
                             {
                                 ctx.set_stream_error(e.to_string());
-                            } else if e
+                            } else if !signature_failure_pending
+                                && e
                                 .downcast_ref::<crate::kiro::stream_response::StreamTruncatedError>()
                                 .is_some()
                             {
@@ -702,12 +704,13 @@ fn create_sse_stream(
                                 tracing::warn!(
                                     "上游流被截断，已按 max_tokens 正常收尾并记录恢复状态: {e}"
                                 );
-                            } else if e.downcast_ref::<
-                                    crate::kiro::stream_response::StreamReadError,
-                                >()
-                                .is_some_and(|error| {
-                                    (error.is_body() || error.is_decode()) && !error.is_timeout()
-                                })
+                            } else if !signature_failure_pending
+                                && e.downcast_ref::<
+                                        crate::kiro::stream_response::StreamReadError,
+                                    >()
+                                    .is_some_and(|error| {
+                                        (error.is_body() || error.is_decode()) && !error.is_timeout()
+                                    })
                             {
                                 ctx.mark_truncated(&truncation_state);
                                 tracing::warn!(
@@ -724,14 +727,17 @@ fn create_sse_stream(
                             Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, truncation_state)))
                         }
                         None => {
+                            let signature_failure_pending = ctx.has_unsigned_native_reasoning();
                             if let Err(e) = decoder.finish() {
                                 tracing::error!("Kiro 响应流提前结束: {}", e);
-                                ctx.mark_truncated(&truncation_state);
-                                tracing::warn!(
-                                    "上游流提前结束且解码未完成，已按 max_tokens 正常收尾并记录恢复状态: {e}"
-                                );
+                                if !signature_failure_pending {
+                                    ctx.mark_truncated(&truncation_state);
+                                    tracing::warn!(
+                                        "上游流提前结束且解码未完成，已按 max_tokens 正常收尾并记录恢复状态: {e}"
+                                    );
+                                }
                             }
-                            if !ctx.completion_seen() {
+                            if !signature_failure_pending && !ctx.completion_seen() {
                                 ctx.mark_truncated(&truncation_state);
                             }
                             let final_events = ctx.generate_final_events();
@@ -908,16 +914,22 @@ async fn handle_non_stream_request(
         }
     }
 
+    let aggregated =
+        super::response::aggregate_content(&decoded_events, thinking_enabled, &tool_name_map);
+    let recoverable = stream_error.is_none() && !aggregated.has_invalid_reasoning;
+
     let decode_error = decoder.finish().err();
     if let Some(e) = decode_error {
-        record_truncated_response(&truncation_state, &truncated_content, &truncated_tool_calls);
+        if recoverable {
+            record_truncated_response(&truncation_state, &truncated_content, &truncated_tool_calls);
+        }
         record_stream_error(
             &mut stream_error,
             format!("Kiro response stream was truncated: {e}"),
         );
     }
 
-    if !completion_signal_seen {
+    if recoverable && !completion_signal_seen {
         record_truncated_response(&truncation_state, &truncated_content, &truncated_tool_calls);
         if stop_reason == "end_turn" {
             stop_reason = "max_tokens".to_string();
@@ -932,9 +944,6 @@ async fn handle_non_stream_request(
             .into_response();
     }
 
-    let aggregated =
-        super::response::aggregate_content(&decoded_events, thinking_enabled, &tool_name_map);
-
     if aggregated.has_invalid_reasoning {
         return (
             StatusCode::BAD_GATEWAY,
@@ -942,6 +951,26 @@ async fn handle_non_stream_request(
                 "api_error",
                 "Kiro reasoning stream ended without a signature",
             )),
+        )
+            .into_response();
+    }
+
+    if aggregated.content.is_empty() && !aggregated.has_tool_use {
+        let reason = decoded_events.iter().find_map(|event| match event {
+            Event::Exception { exception_type, .. }
+                if exception_type == "ContentLengthExceededException" =>
+            {
+                Some("ContentLengthExceededException")
+            }
+            _ => None,
+        });
+        let message = reason.map_or_else(
+            || "Kiro stream ended before the first safe model output".to_string(),
+            |reason| format!("Kiro stream ended before the first safe model output: {reason}"),
+        );
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse::new("api_error", message)),
         )
             .into_response();
     }
@@ -1213,8 +1242,421 @@ mod tests {
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    fn event_stream_frame(event_type: &str, payload: &str) -> Vec<u8> {
+        let mut encoded_headers = Vec::new();
+        for (name, value) in [(":message-type", "event"), (":event-type", event_type)] {
+            encoded_headers.push(name.len() as u8);
+            encoded_headers.extend_from_slice(name.as_bytes());
+            encoded_headers.push(7);
+            encoded_headers.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            encoded_headers.extend_from_slice(value.as_bytes());
+        }
+        let total_length = 16 + encoded_headers.len() + payload.len();
+        let mut frame = Vec::with_capacity(total_length);
+        frame.extend_from_slice(&(total_length as u32).to_be_bytes());
+        frame.extend_from_slice(&(encoded_headers.len() as u32).to_be_bytes());
+        let prelude_crc = crate::kiro::parser::crc::crc32(&frame);
+        frame.extend_from_slice(&prelude_crc.to_be_bytes());
+        frame.extend_from_slice(&encoded_headers);
+        frame.extend_from_slice(payload.as_bytes());
+        let message_crc = crate::kiro::parser::crc::crc32(&frame);
+        frame.extend_from_slice(&message_crc.to_be_bytes());
+        frame
+    }
+
+    async fn sse_server<B>(
+        body: B,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<AtomicUsize>,
+    )
+    where
+        B: Fn(usize) -> Vec<u8> + Clone + Send + Sync + 'static,
+    {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = attempts.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move || {
+                let attempts = server_attempts.clone();
+                let body = body.clone();
+                async move {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    axum::body::Body::from(body(attempt))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test listener should bind");
+        let address = listener.local_addr().expect("listener should have an address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test server should run");
+        });
+        (format!("http://{address}/"), server, attempts)
+    }
+
+    async fn collect_sse(
+        response: crate::kiro::stream_response::KiroStreamResponse,
+        thinking_enabled: bool,
+    ) -> String {
+        collect_sse_with_state(response, thinking_enabled, TruncationState::new()).await
+    }
+
+    async fn collect_sse_with_state(
+        response: crate::kiro::stream_response::KiroStreamResponse,
+        thinking_enabled: bool,
+        truncation_state: std::sync::Arc<TruncationState>,
+    ) -> String {
+        let mut ctx = StreamContext::new_with_thinking(
+            "claude-sonnet-5-5",
+            1,
+            thinking_enabled,
+            std::collections::HashMap::new(),
+        );
+        let initial_events = ctx.generate_initial_events();
+        let mut stream = Box::pin(create_sse_stream(
+            response,
+            ctx,
+            initial_events,
+            truncation_state,
+        ));
+        let mut output = String::new();
+        while let Some(chunk) = stream.next().await {
+            output.push_str(
+                std::str::from_utf8(&chunk.expect("SSE chunks are infallible"))
+                    .expect("SSE output should be UTF-8"),
+            );
+        }
+        output
+    }
+
+    fn sse_text(wire: &str) -> String {
+        wire.split("\n\n")
+            .filter_map(|block| {
+                let data = block.lines().find_map(|line| line.strip_prefix("data: "))?;
+                let value: serde_json::Value = serde_json::from_str(data).ok()?;
+                value
+                    .pointer("/delta/text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn metadata_only_stream_emits_error_not_empty_success() {
+        let (url, server, attempts) = sse_server(|_| {
+            [
+                event_stream_frame("metadataEvent", r#"{"stopReason":"end_turn"}"#),
+                event_stream_frame("contextUsageEvent", r#"{"contextUsagePercentage":30.57}"#),
+            ]
+            .concat()
+        })
+        .await;
+        let initial = reqwest::get(url.clone())
+            .await
+            .expect("initial response should arrive");
+        let retry_url = url.clone();
+        let response = crate::kiro::stream_response::KiroStreamResponse::with_retry_request(
+            initial,
+            move || reqwest::get(retry_url.clone()),
+        );
+
+        let wire = collect_sse(response, true).await;
+        server.abort();
+
+        assert!(wire.contains("event: error"), "wire: {wire}");
+        assert!(!wire.contains("event: message_stop"), "wire: {wire}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn metadata_before_unsigned_reasoning_preserves_probe() {
+        let (url, server, attempts) = sse_server(|attempt| {
+            if attempt == 0 {
+                [
+                    event_stream_frame("metadataEvent", r#"{"stopReason":"end_turn"}"#),
+                    event_stream_frame("reasoningContentEvent", r#"{"text":"secret-unsigned"}"#),
+                    event_stream_frame("assistantResponseEvent", r#"{"content":"unsafe-answer"}"#),
+                ]
+                .concat()
+            } else {
+                [
+                    event_stream_frame(
+                        "reasoningContentEvent",
+                        r#"{"text":"signed reasoning","signature":"sig-safe"}"#,
+                    ),
+                    event_stream_frame("assistantResponseEvent", r#"{"content":"safe-answer"}"#),
+                    event_stream_frame("metadataEvent", r#"{"stopReason":"end_turn"}"#),
+                ]
+                .concat()
+            }
+        })
+        .await;
+        let initial = reqwest::get(url.clone())
+            .await
+            .expect("initial response should arrive");
+        let retry_url = url.clone();
+        let response = crate::kiro::stream_response::KiroStreamResponse::with_retry_request(
+            initial,
+            move || reqwest::get(retry_url.clone()),
+        );
+
+        let wire = collect_sse(response, true).await;
+        server.abort();
+
+        assert!(!wire.contains("secret-unsigned"), "wire: {wire}");
+        assert!(!wire.contains("unsafe-answer"), "wire: {wire}");
+        assert!(wire.contains("signed reasoning"), "wire: {wire}");
+        assert!(wire.contains("sig-safe"), "wire: {wire}");
+        assert!(wire.contains("event: message_stop"), "wire: {wire}");
+        assert!(!wire.contains("event: error"), "wire: {wire}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn unsigned_reasoning_after_output_is_never_exposed() {
+        let (url, server, attempts) = sse_server(|_| {
+            [
+                event_stream_frame(
+                    "assistantResponseEvent",
+                    r#"{"content":"safe-prefix          "}"#,
+                ),
+                event_stream_frame("reasoningContentEvent", r#"{"text":"secret-after-output"}"#),
+            ]
+            .concat()
+        })
+        .await;
+        let initial = reqwest::get(url.clone())
+            .await
+            .expect("initial response should arrive");
+        let retry_url = url.clone();
+        let response = crate::kiro::stream_response::KiroStreamResponse::with_retry_request(
+            initial,
+            move || reqwest::get(retry_url.clone()),
+        );
+
+        let wire = collect_sse(response, true).await;
+        server.abort();
+
+        assert_eq!(sse_text(&wire), "safe-prefix          ", "wire: {wire}");
+        assert!(!wire.contains("secret-after-output"), "wire: {wire}");
+        assert!(wire.contains("event: error"), "wire: {wire}");
+        assert!(!wire.contains("event: message_stop"), "wire: {wire}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn refusal_after_unsigned_prefix_is_not_retried_or_replayed() {
+        let (url, server, attempts) = sse_server(|_| {
+            [
+                event_stream_frame("metadataEvent", r#"{"stopReason":"end_turn"}"#),
+                event_stream_frame("reasoningContentEvent", r#"{"text":"secret-before-refusal"}"#),
+                event_stream_frame(
+                    "metadataEvent",
+                    r#"{"stopReason":"CONTENT_FILTERED","stopDetails":{"refusal":{"category":"REASONING_EXTRACTION","explanation":"The selected model cannot continue this conversation."}}}"#,
+                ),
+            ]
+            .concat()
+        })
+        .await;
+        let initial = reqwest::get(url.clone())
+            .await
+            .expect("initial response should arrive");
+        let retry_url = url.clone();
+        let response = crate::kiro::stream_response::KiroStreamResponse::with_retry_request(
+            initial,
+            move || reqwest::get(retry_url.clone()),
+        );
+
+        let wire = collect_sse(response, true).await;
+        server.abort();
+
+        assert!(wire.contains("CONTENT_FILTERED/REASONING_EXTRACTION"), "wire: {wire}");
+        assert!(!wire.contains("secret-before-refusal"), "wire: {wire}");
+        assert!(!wire.contains("event: message_stop"), "wire: {wire}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_assistant_frame_does_not_open_probe() {
+        let (url, server, attempts) = sse_server(|_| {
+            [
+                event_stream_frame("metadataEvent", r#"{"stopReason":"end_turn"}"#),
+                event_stream_frame("assistantResponseEvent", r#"{"content":""}"#),
+            ]
+            .concat()
+        })
+        .await;
+        let initial = reqwest::get(url.clone())
+            .await
+            .expect("initial response should arrive");
+        let retry_url = url.clone();
+        let response = crate::kiro::stream_response::KiroStreamResponse::with_retry_request(
+            initial,
+            move || reqwest::get(retry_url.clone()),
+        );
+
+        let wire = collect_sse(response, true).await;
+        server.abort();
+
+        assert!(wire.contains("event: error"), "wire: {wire}");
+        assert!(!wire.contains("event: message_stop"), "wire: {wire}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn signed_block_does_not_authorize_later_unsigned_reasoning() {
+        let (url, server, attempts) = sse_server(|_| {
+            [
+                event_stream_frame(
+                    "reasoningContentEvent",
+                    r#"{"text":"signed-a","signature":"sig-a"}"#,
+                ),
+                event_stream_frame("reasoningContentEvent", r#"{"text":"unsigned-b"}"#),
+                event_stream_frame("metadataEvent", r#"{"stopReason":"end_turn"}"#),
+            ]
+            .concat()
+        })
+        .await;
+        let initial = reqwest::get(url.clone())
+            .await
+            .expect("initial response should arrive");
+        let retry_url = url.clone();
+        let response = crate::kiro::stream_response::KiroStreamResponse::with_retry_request(
+            initial,
+            move || reqwest::get(retry_url.clone()),
+        );
+
+        let wire = collect_sse(response, true).await;
+        server.abort();
+
+        assert!(wire.contains("signed-a"), "wire: {wire}");
+        assert!(wire.contains("sig-a"), "wire: {wire}");
+        assert!(!wire.contains("unsigned-b"), "wire: {wire}");
+        assert!(wire.contains("event: error"), "wire: {wire}");
+        assert!(!wire.contains("event: message_stop"), "wire: {wire}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn redacted_event_after_unsigned_reasoning_fails_before_emitting_block() {
+        let (url, server, attempts) = sse_server(|_| {
+            [
+                event_stream_frame("assistantResponseEvent", r#"{"content":"safe-prefix"}"#),
+                event_stream_frame("reasoningContentEvent", r#"{"text":"secret-before-redacted"}"#),
+                event_stream_frame(
+                    "reasoningContentEvent",
+                    r#"{"redactedContent":"redacted-must-not-appear"}"#,
+                ),
+            ]
+            .concat()
+        })
+        .await;
+        let initial = reqwest::get(url.clone())
+            .await
+            .expect("initial response should arrive");
+        let retry_url = url.clone();
+        let response = crate::kiro::stream_response::KiroStreamResponse::with_retry_request(
+            initial,
+            move || reqwest::get(retry_url.clone()),
+        );
+
+        let wire = collect_sse(response, true).await;
+        server.abort();
+
+        assert!(!wire.contains("secret-before-redacted"), "wire: {wire}");
+        assert!(!wire.contains("redacted-must-not-appear"), "wire: {wire}");
+        assert!(wire.contains("event: error"), "wire: {wire}");
+        assert!(!wire.contains("event: message_stop"), "wire: {wire}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn unsigned_reasoning_does_not_record_truncation_recovery() {
+        let (url, server, _attempts) = sse_server(|_| {
+            [
+                event_stream_frame("assistantResponseEvent", r#"{"content":"safe-prefix"}"#),
+                event_stream_frame("reasoningContentEvent", r#"{"text":"unsigned-eof"}"#),
+            ]
+            .concat()
+        })
+        .await;
+        let initial = reqwest::get(url.clone())
+            .await
+            .expect("initial response should arrive");
+        let retry_url = url.clone();
+        let response = crate::kiro::stream_response::KiroStreamResponse::with_retry_request(
+            initial,
+            move || reqwest::get(retry_url.clone()),
+        );
+        let truncation_state = TruncationState::new();
+
+        let wire = collect_sse_with_state(response, true, truncation_state.clone()).await;
+        server.abort();
+        let mut next_request = MessagesRequest {
+            model: "claude-sonnet-5-5".to_string(),
+            max_tokens: 32,
+            messages: vec![crate::anthropic::types::Message {
+                role: "assistant".to_string(),
+                content: serde_json::json!("safe-prefix"),
+            }],
+            stream: false,
+            system: None,
+            tools: None,
+            tool_choice: None,
+            thinking: None,
+            output_config: None,
+            metadata: None,
+        };
+        apply_recovery(&mut next_request, &truncation_state);
+
+        assert!(wire.contains("event: error"), "wire: {wire}");
+        assert_eq!(next_request.messages.len(), 1);
+        assert_eq!(next_request.messages[0].content, "safe-prefix");
+    }
+
+    #[tokio::test]
+    async fn blank_signature_does_not_mask_explicit_refusal() {
+        let (url, server, attempts) = sse_server(|_| {
+            [
+                event_stream_frame("assistantResponseEvent", r#"{"content":"safe-prefix"}"#),
+                event_stream_frame(
+                    "reasoningContentEvent",
+                    r#"{"text":"secret-blank-signature","signature":" "}"#,
+                ),
+                event_stream_frame(
+                    "metadataEvent",
+                    r#"{"stopReason":"CONTENT_FILTERED","stopDetails":{"refusal":{"category":"REASONING_EXTRACTION","explanation":"The selected model cannot continue this conversation."}}}"#,
+                ),
+            ]
+            .concat()
+        })
+        .await;
+        let initial = reqwest::get(url.clone())
+            .await
+            .expect("initial response should arrive");
+        let retry_url = url.clone();
+        let response = crate::kiro::stream_response::KiroStreamResponse::with_retry_request(
+            initial,
+            move || reqwest::get(retry_url.clone()),
+        );
+
+        let wire = collect_sse(response, true).await;
+        server.abort();
+
+        assert!(wire.contains("CONTENT_FILTERED/REASONING_EXTRACTION"), "wire: {wire}");
+        assert!(!wire.contains("ended without a signature"), "wire: {wire}");
+        assert!(!wire.contains("secret-blank-signature"), "wire: {wire}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
-    fn metadata_only_completion_finishes_without_error_or_fake_content() {
+    fn metadata_after_content_finishes_without_error() {
         let mut ctx = StreamContext::new_with_thinking(
             "claude-sonnet-5-5",
             1,
@@ -1222,6 +1664,10 @@ mod tests {
             std::collections::HashMap::new(),
         );
         let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_kiro_event(&Event::AssistantResponse(
+            serde_json::from_value(serde_json::json!({"content":"answer"}))
+                .expect("assistant event should deserialize"),
+        )));
         events.extend(ctx.process_kiro_event(&Event::Metadata(
             Default::default(),
         )));
@@ -1234,7 +1680,7 @@ mod tests {
         assert!(ctx.completion_seen());
         assert!(wire.contains("event: message_stop"));
         assert!(!wire.contains("event: error"));
-        assert!(!wire.contains("content_block_delta"));
+        assert!(wire.contains("answer"));
     }
 
     #[test]

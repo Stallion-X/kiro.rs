@@ -1084,7 +1084,7 @@ fn convert_assistant_message(
         } else {
             format!("<thinking>{}</thinking>", thinking_content)
         }
-    } else if text_content.is_empty() && !tool_uses.is_empty() {
+    } else if text_content.is_empty() {
         " ".to_string()
     } else {
         text_content
@@ -1144,7 +1144,7 @@ fn merge_assistant_messages(
         }
     }
 
-    let content = if content_parts.is_empty() && !all_tool_uses.is_empty() {
+    let content = if content_parts.is_empty() {
         " ".to_string()
     } else {
         content_parts.join("\n\n")
@@ -2292,6 +2292,30 @@ mod tests {
     }
 
     #[test]
+    fn merged_native_reasoning_only_messages_keep_nonempty_content() {
+        use super::super::types::Message as AnthropicMessage;
+
+        let first = AnthropicMessage {
+            role: "assistant".to_string(),
+            content: serde_json::json!([
+                {"type":"thinking","thinking":"first","signature":" "}
+            ]),
+        };
+        let second = AnthropicMessage {
+            role: "assistant".to_string(),
+            content: serde_json::json!([
+                {"type":"thinking","thinking":"second","signature":""}
+            ]),
+        };
+        let messages = [&first, &second];
+
+        let merged = merge_assistant_messages(&messages, &mut HashMap::new(), true)
+            .expect("reasoning-only messages should merge");
+        assert_eq!(merged.assistant_response_message.content, " ");
+        assert!(merged.assistant_response_message.reasoning_content.is_none());
+    }
+
+    #[test]
     fn test_assistant_thinking_signature_is_replayed_in_kiro_history() {
         // Given: an Anthropic assistant response containing signed thinking.
         use super::super::types::Message as AnthropicMessage;
@@ -2423,7 +2447,7 @@ mod tests {
                 .is_none()
         );
         assert!(!converted.assistant_response_message.content.contains("<thinking>"));
-        assert!(converted.assistant_response_message.content.is_empty());
+        assert_eq!(converted.assistant_response_message.content, " ");
     }
 
     #[test]

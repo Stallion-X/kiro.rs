@@ -31,8 +31,21 @@ pub(crate) fn aggregate_content(
     tool_name_map: &HashMap<String, String>,
 ) -> AggregatedContent {
     let mut blocks = Vec::new();
+    let mut native_reasoning_open = false;
 
     for event in events {
+        if matches!(
+            event,
+            Event::AssistantResponse(_)
+                | Event::ToolUse(_)
+                | Event::Metadata(_)
+                | Event::Metering(_)
+                | Event::ContextUsage(_)
+                | Event::Error { .. }
+                | Event::Exception { .. }
+        ) {
+            native_reasoning_open = false;
+        }
         match event {
             Event::ReasoningContent(reasoning) => {
                 if let Some(data) = reasoning
@@ -40,19 +53,28 @@ pub(crate) fn aggregate_content(
                     .as_ref()
                     .filter(|value| !value.is_empty())
                 {
+                    native_reasoning_open = false;
                     blocks.push(ContentBlock::RedactedThinking(data.clone()));
-                } else if !reasoning.text.is_empty() || reasoning.signature.is_some() {
-                    match blocks.last_mut() {
-                        Some(ContentBlock::Thinking { text, signature }) => {
-                            text.push_str(&reasoning.text);
-                            if reasoning.signature.is_some() {
-                                *signature = reasoning.signature.clone();
-                            }
+                } else {
+                    if !native_reasoning_open {
+                        blocks.push(ContentBlock::Thinking {
+                            text: String::new(),
+                            signature: None,
+                        });
+                        native_reasoning_open = true;
+                    }
+                    if let Some(ContentBlock::Thinking { text, signature }) = blocks.last_mut() {
+                        text.push_str(&reasoning.text);
+                        if reasoning.signature.is_some() {
+                            *signature = reasoning.signature.clone();
                         }
-                        _ => blocks.push(ContentBlock::Thinking {
-                            text: reasoning.text.clone(),
-                            signature: reasoning.signature.clone(),
-                        }),
+                    }
+                    if reasoning
+                        .signature
+                        .as_deref()
+                        .is_some_and(|signature| !signature.trim().is_empty())
+                    {
+                        native_reasoning_open = false;
                     }
                 }
             }
@@ -276,7 +298,7 @@ mod tests {
     fn test_aggregate_content_marks_native_reasoning_without_signature_invalid() {
         // Given: native reasoning text without the signature required for replay.
         let events = vec![Event::ReasoningContent(ReasoningContentEvent {
-            text: "thought".to_string(),
+            text: String::new(),
             signature: None,
             redacted_content: None,
         })];
@@ -301,5 +323,58 @@ mod tests {
 
         assert!(result.has_invalid_reasoning);
         assert!(result.content.is_empty());
+    }
+
+    #[test]
+    fn signed_reasoning_does_not_authorize_later_unsigned_text() {
+        let events = vec![
+            Event::ReasoningContent(ReasoningContentEvent {
+                text: "signed-a".to_string(),
+                signature: Some("sig-a".to_string()),
+                redacted_content: None,
+            }),
+            Event::ReasoningContent(ReasoningContentEvent {
+                text: "unsigned-b".to_string(),
+                signature: None,
+                redacted_content: None,
+            }),
+        ];
+
+        let result = aggregate_content(&events, true, &HashMap::new());
+
+        assert!(result.has_invalid_reasoning);
+        assert_eq!(result.content.len(), 1);
+        assert_eq!(result.content[0]["thinking"], "signed-a");
+        assert_eq!(result.content[0]["signature"], "sig-a");
+        assert!(!serde_json::to_string(&result.content)
+            .unwrap()
+            .contains("unsigned-b"));
+    }
+
+    #[test]
+    fn terminal_metadata_prevents_late_signature_repair() {
+        let events = vec![
+            Event::ReasoningContent(ReasoningContentEvent {
+                text: "unsigned-a".to_string(),
+                signature: None,
+                redacted_content: None,
+            }),
+            Event::Metadata(crate::kiro::model::events::MetadataEvent {
+                stop_reason: Some("end_turn".to_string()),
+                stop_details: None,
+            }),
+            Event::ReasoningContent(ReasoningContentEvent {
+                text: String::new(),
+                signature: Some("sig-late".to_string()),
+                redacted_content: None,
+            }),
+        ];
+
+        let result = aggregate_content(&events, true, &HashMap::new());
+
+        assert!(result.has_invalid_reasoning);
+        assert!(!serde_json::to_string(&result.content)
+            .unwrap()
+            .contains("unsigned-a"));
     }
 }
