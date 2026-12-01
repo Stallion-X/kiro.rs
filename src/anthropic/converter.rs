@@ -475,6 +475,16 @@ pub fn convert_request(req: &MessagesRequest) -> Result<ConversionResult, Conver
         tracing::info!("工具名称映射: {} 个超长名称已缩短", tool_name_map.len());
     }
 
+    if let Some(thinking) = req.thinking.as_ref().filter(|t| t.is_enabled())
+        && !model_supports_native_reasoning(&req.model)
+    {
+        tracing::warn!(
+            model = %req.model,
+            thinking_type = %thinking.thinking_type,
+            "模型不支持原生 reasoning，thinking 配置已被忽略"
+        );
+    }
+
     Ok(ConversionResult {
         conversation_state,
         tool_name_map,
@@ -1306,6 +1316,74 @@ mod tests {
         validate_thinking(&req).expect("OMP thinking-off mode should be accepted");
         assert!(!req.thinking.as_ref().unwrap().is_enabled());
         assert!(build_additional_model_request_fields(&req).is_none());
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn convert_capturing_logs(req: &MessagesRequest) -> (ConversionResult, String) {
+        let logs = LogBuffer::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, || convert_request(req))
+            .expect("request should convert");
+        let logs = String::from_utf8_lossy(&logs.0.lock()).into_owned();
+        (result, logs)
+    }
+
+    #[test]
+    fn non_native_model_warns_that_thinking_is_ignored() {
+        // Given: enabled thinking on a model without a native reasoning channel.
+        let mut req = MessagesRequest {
+            model: "claude-sonnet-4-5-20250929".to_string(),
+            max_tokens: 4096,
+            messages: vec![super::super::types::Message {
+                role: "user".to_string(),
+                content: serde_json::json!("hello"),
+            }],
+            stream: false,
+            system: None,
+            tools: None,
+            tool_choice: None,
+            thinking: Some(super::super::types::Thinking {
+                thinking_type: "enabled".to_string(),
+                budget_tokens: Some(2048),
+                display: None,
+            }),
+            output_config: None,
+            metadata: None,
+        };
+
+        // When: the request is converted.
+        let (result, logs) = convert_capturing_logs(&req);
+
+        // Then: the request is forwarded without any thinking signal, and the drop is logged.
+        assert!(result.additional_model_request_fields.is_none());
+        let state = serde_json::to_string(&result.conversation_state).unwrap();
+        assert!(!state.contains("thinking"), "state: {state}");
+        assert!(logs.contains("WARN"), "logs: {logs}");
+        assert!(logs.contains("thinking 配置已被忽略"), "logs: {logs}");
+        assert!(logs.contains("claude-sonnet-4-5-20250929"), "logs: {logs}");
+
+        // And: a native reasoning model consumes the same config without the warning.
+        req.model = "claude-sonnet-5-5".to_string();
+        let (result, logs) = convert_capturing_logs(&req);
+        assert!(result.additional_model_request_fields.is_some());
+        assert!(!logs.contains("thinking 配置已被忽略"), "logs: {logs}");
     }
 
     #[test]

@@ -1243,8 +1243,25 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn event_stream_frame(event_type: &str, payload: &str) -> Vec<u8> {
+        encode_frame(
+            &[(":message-type", "event"), (":event-type", event_type)],
+            payload,
+        )
+    }
+
+    fn exception_frame(exception_type: &str, payload: &str) -> Vec<u8> {
+        encode_frame(
+            &[
+                (":message-type", "exception"),
+                (":exception-type", exception_type),
+            ],
+            payload,
+        )
+    }
+
+    fn encode_frame(headers: &[(&str, &str)], payload: &str) -> Vec<u8> {
         let mut encoded_headers = Vec::new();
-        for (name, value) in [(":message-type", "event"), (":event-type", event_type)] {
+        for (name, value) in headers {
             encoded_headers.push(name.len() as u8);
             encoded_headers.extend_from_slice(name.as_bytes());
             encoded_headers.push(7);
@@ -1278,7 +1295,7 @@ mod tests {
         let server_attempts = attempts.clone();
         let app = axum::Router::new().route(
             "/",
-            axum::routing::get(move || {
+            axum::routing::any(move || {
                 let attempts = server_attempts.clone();
                 let body = body.clone();
                 async move {
@@ -1507,6 +1524,149 @@ mod tests {
         assert!(wire.contains("event: error"), "wire: {wire}");
         assert!(!wire.contains("event: message_stop"), "wire: {wire}");
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    struct LocalEndpoint(String);
+
+    impl crate::kiro::endpoint::KiroEndpoint for LocalEndpoint {
+        fn name(&self) -> &'static str {
+            "local"
+        }
+
+        fn api_url(&self, _ctx: &crate::kiro::endpoint::RequestContext<'_>) -> String {
+            self.0.clone()
+        }
+
+        fn mcp_url(&self, _ctx: &crate::kiro::endpoint::RequestContext<'_>) -> String {
+            self.0.clone()
+        }
+
+        fn decorate_api(
+            &self,
+            request: reqwest::RequestBuilder,
+            _ctx: &crate::kiro::endpoint::RequestContext<'_>,
+        ) -> reqwest::RequestBuilder {
+            request
+        }
+
+        fn decorate_mcp(
+            &self,
+            request: reqwest::RequestBuilder,
+            _ctx: &crate::kiro::endpoint::RequestContext<'_>,
+        ) -> reqwest::RequestBuilder {
+            request
+        }
+
+        fn transform_api_body(
+            &self,
+            body: &str,
+            _ctx: &crate::kiro::endpoint::RequestContext<'_>,
+        ) -> String {
+            body.to_owned()
+        }
+    }
+
+    async fn non_stream_response(frames: Vec<u8>) -> (StatusCode, serde_json::Value) {
+        let (url, server, _attempts) = sse_server(move |_| frames.clone()).await;
+        let credentials = crate::kiro::model::credentials::KiroCredentials {
+            kiro_api_key: Some("ksk_test_key".to_owned()),
+            auth_method: Some("api_key".to_owned()),
+            machine_id: Some("test-machine".to_owned()),
+            endpoint: Some("local".to_owned()),
+            ..Default::default()
+        };
+        let token_manager = Arc::new(
+            crate::kiro::token_manager::MultiTokenManager::new(
+                crate::model::config::Config::default(),
+                vec![credentials],
+                None,
+                None,
+                false,
+            )
+            .expect("token manager should build"),
+        );
+        let endpoint: Arc<dyn crate::kiro::endpoint::KiroEndpoint> = Arc::new(LocalEndpoint(url));
+        let provider = Arc::new(crate::kiro::provider::KiroProvider::with_proxy(
+            token_manager,
+            None,
+            std::collections::HashMap::from([("local".to_owned(), endpoint)]),
+            "local".to_owned(),
+        ));
+        let request_body = SerializedKiroRequest {
+            primary: "{}".to_owned(),
+            reasoning_fallback: None,
+        };
+
+        let response = handle_non_stream_request(
+            provider,
+            &request_body,
+            "claude-sonnet-5-5",
+            1,
+            false,
+            std::collections::HashMap::new(),
+            TruncationState::new(),
+            None,
+        )
+        .await;
+        server.abort();
+
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body should be readable");
+        let body = serde_json::from_slice(&body).expect("response body should be JSON");
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn non_stream_without_model_output_is_bad_gateway() {
+        // Given: upstream turns that finish without any visible model output.
+        let cases = [
+            (
+                "metadata only",
+                [
+                    event_stream_frame("metadataEvent", r#"{"stopReason":"end_turn"}"#),
+                    event_stream_frame("contextUsageEvent", r#"{"contextUsagePercentage":30.57}"#),
+                ]
+                .concat(),
+                "Kiro stream ended before the first safe model output",
+            ),
+            (
+                "content length exceeded",
+                exception_frame(
+                    "ContentLengthExceededException",
+                    r#"{"message":"too long"}"#,
+                ),
+                "Kiro stream ended before the first safe model output: ContentLengthExceededException",
+            ),
+        ];
+
+        for (name, frames, expected) in cases {
+            // When: the non-streaming handler aggregates the upstream response.
+            let (status, body) = non_stream_response(frames).await;
+
+            // Then: the client receives an upstream error instead of an empty success.
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{name}: {body}");
+            assert_eq!(body["error"]["type"], "api_error", "{name}: {body}");
+            assert_eq!(body["error"]["message"], expected, "{name}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_stream_model_output_is_returned() {
+        let (status, body) = non_stream_response(
+            [
+                event_stream_frame("assistantResponseEvent", r#"{"content":"Hello"}"#),
+                event_stream_frame("metadataEvent", r#"{"stopReason":"end_turn"}"#),
+            ]
+            .concat(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["content"][0]["type"], "text", "{body}");
+        assert_eq!(body["content"][0]["text"], "Hello", "{body}");
+        assert_eq!(body["stop_reason"], "end_turn", "{body}");
     }
 
     #[tokio::test]
