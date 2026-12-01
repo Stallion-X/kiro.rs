@@ -21,6 +21,8 @@
 >
 > - **现状**：每个 thinking 块会先在服务端缓冲，等上游给出该块的签名后，再作为一个完整的块一次性下发。思考期间客户端看不到思考过程（连接靠 ping 保活），思考结束后整段出现；正文和工具调用仍然实时流式。流式请求中，单个 thinking 块在签名前缓冲超过 1 MiB（流开头的首个块按含帧开销的原始字节计）会以错误结束本轮。
 > - **原因**：Kiro 只在每个 reasoning 块的末尾才给出签名。只下发已签名 thinking 最初是为了防止未签名或半截的 thinking 被客户端写进历史、在下一轮回放：早期代理会把回放回来的未签名 thinking 转成 `<thinking>` 文本，触发 `CONTENT_FILTERED / REASONING_EXTRACTION` 拒答；签名为空或与文本对不上的块回放时则可能被 Kiro 以 `THINKING_SIGNATURE_INVALID` 拒绝。现在代理在回放时会直接丢弃未签名的 thinking，这条路径已在回放侧堵上；继续整块下发，一是因为流开头的第一个 thinking 块要扣到签名到达，签名缺失时代理才能对客户端透明地重新请求（最多共 3 次尝试），字节一旦发给客户端就无法再重试；二是作为额外防线，不把无法验证的半截 thinking 交给客户端。
+>
+> 遇到输出上限、上游错误、拒答时代理返回什么，以及 OpenCode / Claude Code / pi 各自会怎么处理，见 [客户端兼容说明](#客户端兼容说明)。
 
 ---
 
@@ -90,6 +92,7 @@
   - [工具调用](#工具调用)
 - [模型映射](#模型映射)
 - [Admin（可选）](#admin可选)
+- [客户端兼容说明](#客户端兼容说明)
 - [注意事项](#注意事项)
 - [项目结构](#项目结构)
 - [技术栈](#技术栈)
@@ -486,6 +489,44 @@ RUST_LOG=debug ./target/release/kiro-rs
 
 - **Admin UI**
   - `GET /admin` - 访问管理页面（需要在编译前构建 `admin-ui/dist`）
+
+## 客户端兼容说明
+
+本节说明上游出现输出上限、错误或拒答时代理返回什么，以及主流客户端收到后会怎么处理。客户端行为来自 2026-12-01 对各项目源码和官方文档的调研，后续版本可能变化。
+
+### 代理的返回策略
+
+流式请求在 Kiro 返回响应头后就已经向客户端回了 HTTP 200 和 `message_start`，之后出错只能在流里发 `event: error`，不会出现 HTTP 502。
+
+| 情况 | 流式 | 非流式 |
+|------|------|--------|
+| 到达输出上限（`ContentLengthExceededException`），且还没有任何正文或工具调用（例如思考就用完了预算） | HTTP 200，无内容块，`stop_reason: max_tokens` | HTTP 502，错误信息注明 `ContentLengthExceededException` |
+| 到达输出上限，已有正文或工具调用 | `stop_reason: max_tokens`，并记录截断恢复状态，下一轮自动修补 | 同左 |
+| 没有任何输出，也没有到达上限的原因（例如只收到 metadata / 计费事件） | `event: error`，不重试 | HTTP 502 |
+| Kiro 返回错误或异常（包括 reasoning 尚未签名时） | `event: error`，内容为上游的真实错误；流开头遇到 Kiro 的瞬态错误时，代理先在内部重新请求（最多共 3 次尝试） | HTTP 502，内容为上游的真实错误 |
+| Kiro 拒答（`CONTENT_FILTERED`） | `event: error`，带拒答类别和说明，不重试 | HTTP 502 |
+
+几点说明：
+
+- **输出上限按正常结束处理，不当作错误。** Anthropic 官方 API 把 `max_tokens` 视为正常的停止原因，并说明 thinking 可能耗尽全部输出预算、导致没有正文。主流客户端对 `max_tokens` 都有专门的恢复路径（见下表）；如果改为报错，客户端会把同一个请求原样重试多次，而这种失败大多会重复出现。
+- **流式和非流式在第一行不一致是有意保留的。** OpenCode、Claude Code、pi 的对话都走流式，非流式的这个 502 基本不会被碰到。
+- **错误文案避开客户端的关键词匹配。** OpenCode 和 pi 会按错误文本判断「上下文超长」并自动压缩上下文。代理的错误信息不应包含 `prompt is too long`、`context window`、`maximum context length` 之类的字样，否则会误触发压缩。当前文案（如 `ContentLengthExceededException`）不会命中。
+
+### 客户端的处理方式
+
+| 客户端 | 流式：空内容 + `max_tokens` | 流式：`event: error`（`api_error`） | HTTP 502 |
+|--------|------------------------------|--------------------------------------|----------|
+| **OpenCode** | 视为到达输出上限，自动发续写提示继续；连续多次到达上限会报错停止 | 视为可重试的服务端错误，界面显示重试中，最多 10 次（间隔约 2 秒递增到 10 秒），用完后报错停止 | 对话始终走流式，基本碰不到；碰到同样按可重试错误处理 |
+| **Claude Code** | 视为正常结束；没有正文时可能显示空白回复后回到输入框（社区有反馈） | 官方 SDK 抛出不带 HTTP 状态码的 `APIError`（不是连接错误），SDK 本身不重试流中途的错误；官方文档称 thinking 之后、正文之前的服务端错误最多重试 2 次，但没有写明这类事件如何归类 | SDK 和 Claude Code 都会重试，Claude Code 默认最多 10 次 |
+| **pi / oh-my-pi（OMP）** | 记为 `length`；开启自动压缩时可能先压缩一次上下文再重试，否则以空回复结束 | 错误内容含 `"type":"api_error"`，判定为可重试，默认最多 3 次，之后提示 `Retry failed after N attempts` | 对话始终走流式；Anthropic SDK 自带的重试被关闭，只走 pi 自己的重试 |
+
+三家客户端都不会把这些情况当成网络故障卡住，重试都有上限。
+
+调研依据：
+
+- OpenCode：[`anomalyco/opencode@c0f4b80`](https://github.com/anomalyco/opencode/tree/c0f4b80323f7a146c893fa8a969bb14bce9929e3)，`packages/ai/src/protocols/anthropic-messages.ts`、`packages/ai/src/provider-error.ts`、`packages/core/src/model-retry.ts`、`packages/core/src/session/runner/`
+- Claude Code：[错误与重试文档](https://code.claude.com/docs/en/errors#automatic-retries)、[`anthropic-sdk-typescript@3ece9e3`](https://github.com/anthropics/anthropic-sdk-typescript/tree/3ece9e31db6e223770ed6fffdeff6bb1c9e74951) 的 `src/core/streaming.ts` 与 `src/client.ts`、[stop reason 文档](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#max_tokens)
+- pi：[`badlogic/pi-mono@a5b95c1`](https://github.com/badlogic/pi-mono/tree/a5b95c12185dc0f1e0579fff5be4dab4fad27343)，`packages/ai/src/api/anthropic-messages.ts`、`packages/ai/src/utils/retry.ts`、`packages/ai/src/utils/overflow.ts`；OMP 为 [`can1357/oh-my-pi@eb5f79e`](https://github.com/can1357/oh-my-pi/tree/eb5f79eb9c118b980cf00dbc92606fabe5027194)，同样走流式、自行解析 SSE，流中途的错误同样转成错误回复，重试细节以 pi 为准，未逐项核对
 
 ## 注意事项
 
