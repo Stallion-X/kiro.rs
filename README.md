@@ -17,6 +17,11 @@
 }
 ```
 
+> **thinking 目前不是逐字流式输出**（适用于 GPT 5.6、Claude 4.6+ 与 Claude 5 的原生 reasoning）
+>
+> - **现状**：每个 thinking 块会先在服务端缓冲，等上游给出该块的签名后，再作为一个完整的块一次性下发。思考期间客户端看不到思考过程（连接靠 ping 保活），思考结束后整段出现；正文和工具调用仍然实时流式。流式请求中，单个 thinking 块在签名前缓冲超过 1 MiB（流开头的首个块按含帧开销的原始字节计）会以错误结束本轮。
+> - **原因**：Kiro 只在 reasoning 流的末尾才下发签名。如果提前把未签名或半截的 thinking 发给客户端，客户端会把它写进历史并在下一轮回放，可能被 Kiro 以 `THINKING_SIGNATURE_INVALID` 拒绝，或触发 `CONTENT_FILTERED / REASONING_EXTRACTION` 拒答。因此只下发已签名的完整 thinking 块。
+
 ---
 
 <table>

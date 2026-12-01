@@ -111,6 +111,16 @@ fn reasoning_extraction_frame() -> Vec<u8> {
     )
 }
 
+fn upstream_error_frame() -> Vec<u8> {
+    event_stream_frame(
+        &[
+            (":message-type", "error"),
+            (":error-code", "ThrottlingException"),
+        ],
+        "rate exceeded",
+    )
+}
+
 async fn response_server<B>(body: B) -> (String, tokio::task::JoinHandle<()>)
 where
     B: Fn(usize) -> Vec<u8> + Clone + Send + Sync + 'static,
@@ -605,6 +615,72 @@ async fn metadata_refusal_is_exposed_without_retry() {
     // Then: the refusal is surfaced without an internal model or reasoning downgrade.
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
     assert!(error.to_string().contains("CONTENT_FILTERED/REASONING_EXTRACTION"));
+}
+
+#[tokio::test]
+async fn upstream_error_after_unsigned_reasoning_is_exposed_without_retry() {
+    // Given: Kiro fails with a non-transient error while reasoning is still unsigned.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let server_attempts = attempts.clone();
+    let expected = [reasoning_frame("pending", None), upstream_error_frame()].concat();
+    let body = expected.clone();
+    let (url, server) = response_server(move |_| {
+        server_attempts.fetch_add(1, Ordering::SeqCst);
+        body.clone()
+    })
+    .await;
+    let initial = reqwest::get(url.clone())
+        .await
+        .expect("initial response should arrive");
+    let retry_url = url.clone();
+    let response =
+        KiroStreamResponse::with_retry_request(initial, move || reqwest::get(retry_url.clone()));
+
+    // When: the error reaches the startup probe.
+    let actual = collect(response)
+        .await
+        .expect("the upstream error must reach the SSE converter");
+    server.abort();
+
+    // Then: the error is replayed once instead of being retried as a missing signature.
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn bookkeeping_between_reasoning_and_signature_is_exposed_without_retry() {
+    // Given: metering and context usage arrive before the reasoning signature.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let server_attempts = attempts.clone();
+    let expected = [
+        reasoning_frame("first ", None),
+        metadata_only_frame(),
+        reasoning_frame("second", Some("sig-valid")),
+        assistant_frame(),
+    ]
+    .concat();
+    let body = expected.clone();
+    let (url, server) = response_server(move |_| {
+        server_attempts.fetch_add(1, Ordering::SeqCst);
+        body.clone()
+    })
+    .await;
+    let initial = reqwest::get(url.clone())
+        .await
+        .expect("initial response should arrive");
+    let retry_url = url.clone();
+    let response =
+        KiroStreamResponse::with_retry_request(initial, move || reqwest::get(retry_url.clone()));
+
+    // When: the downstream consumes the stream.
+    let actual = collect(response)
+        .await
+        .expect("bookkeeping events must not invalidate pending reasoning");
+    server.abort();
+
+    // Then: the signed stream is replayed unchanged from the first attempt.
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test]

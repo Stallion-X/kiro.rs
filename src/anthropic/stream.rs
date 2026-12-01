@@ -543,6 +543,9 @@ pub struct StreamContext {
     pub pending_reasoning_signature: Option<String>,
     /// 原生 reasoning 在签名验证前暂存的文本，绝不提前下发
     pending_reasoning_text: String,
+    /// 未签名 reasoning 已因上游错误被丢弃：之后到达的签名只覆盖被丢弃前缀+尾部的全文，
+    /// 不能再用来给残余尾部签名，后续 reasoning 一律忽略
+    reasoning_discarded_by_upstream: bool,
     /// 上游流或协议转换失败时发送给客户端的终止错误
     stream_error: Option<String>,
     /// 是否已经进入不可恢复的流错误状态
@@ -581,6 +584,7 @@ impl StreamContext {
             reasoning_block_open: false,
             pending_reasoning_signature: None,
             pending_reasoning_text: String::new(),
+            reasoning_discarded_by_upstream: false,
             stream_error: None,
             stream_failed: false,
             completion_signal_seen: false,
@@ -692,6 +696,7 @@ impl StreamContext {
         }
 
         let mut events = match event {
+            Event::ReasoningContent(_) if self.reasoning_discarded_by_upstream => Vec::new(),
             Event::ReasoningContent(reasoning) if self.thinking_enabled => {
                 self.process_reasoning_content(reasoning)
             }
@@ -714,11 +719,9 @@ impl StreamContext {
                 }
                 events
             }
+            // contextUsage / metering 只是记账事件，不构成 reasoning 边界：
+            // 不关闭也不判定 reasoning 块，夹在 reasoning 中间时后续签名仍可正常收尾
             Event::ContextUsage(context_usage) => {
-                let events = self.close_reasoning_if_open();
-                if self.stream_failed {
-                    return events;
-                }
                 self.completion_signal_seen = true;
                 // 从上下文使用百分比计算实际的 input_tokens
                 let window_size = get_context_window_size(&self.model);
@@ -735,15 +738,11 @@ impl StreamContext {
                     context_usage.context_usage_percentage,
                     actual_input_tokens
                 );
-                events
+                Vec::new()
             }
             Event::Metering(()) => {
-                let events = self.close_reasoning_if_open();
-                if self.stream_failed {
-                    return events;
-                }
                 self.completion_signal_seen = true;
-                events
+                Vec::new()
             }
             Event::Metadata(metadata) => {
                 if let Some(error) = metadata.refusal_error() {
@@ -763,10 +762,7 @@ impl StreamContext {
                 error_code,
                 error_message,
             } => {
-                let events = self.close_reasoning_if_open();
-                if self.stream_failed {
-                    return events;
-                }
+                let events = self.end_reasoning_on_upstream_failure();
                 tracing::error!("收到错误事件: {} - {}", error_code, error_message);
                 self.set_stream_error(format!("Kiro error {error_code}: {error_message}"));
                 events
@@ -775,10 +771,7 @@ impl StreamContext {
                 exception_type,
                 message,
             } => {
-                let events = self.close_reasoning_if_open();
-                if self.stream_failed {
-                    return events;
-                }
+                let events = self.end_reasoning_on_upstream_failure();
                 // 处理 ContentLengthExceededException
                 if exception_type == "ContentLengthExceededException" {
                     self.state_manager.set_stop_reason("max_tokens");
@@ -902,6 +895,24 @@ impl StreamContext {
                 .pending_reasoning_signature
                 .as_deref()
                 .is_none_or(|signature| signature.trim().is_empty())
+    }
+
+    /// 上游以 Error/Exception 终止当前轮时收尾 reasoning 块。
+    ///
+    /// 未签名的块既不能回放也不能外泄，直接丢弃而不是判定为「缺签名」失败，
+    /// 这样上游的真实错误或停止原因（如 ContentLengthExceededException → max_tokens）
+    /// 才是唯一的终止原因，不会被首错生效的 `set_stream_error` 遮蔽。
+    fn end_reasoning_on_upstream_failure(&mut self) -> Vec<SseEvent> {
+        if self.has_unsigned_native_reasoning() {
+            tracing::warn!(
+                pending_bytes = self.pending_reasoning_text.len(),
+                "上游以错误终止，丢弃尚未签名的 reasoning"
+            );
+            self.discard_pending_reasoning();
+            self.reasoning_discarded_by_upstream = true;
+            return Vec::new();
+        }
+        self.close_reasoning_if_open()
     }
 
     /// 切到 text/tool_use 或流结束前关闭 reasoning 块：先发 signature_delta（Anthropic 规范要求紧接 stop 前），再发 content_block_stop
@@ -1644,6 +1655,155 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event, "error");
         assert!(events[0].data.to_string().contains("exceeded 1 MiB"));
+    }
+
+    fn native_reasoning_event(text: &str, signature: Option<&str>) -> Event {
+        Event::ReasoningContent(crate::kiro::model::events::ReasoningContentEvent {
+            text: text.to_string(),
+            signature: signature.map(str::to_string),
+            redacted_content: None,
+        })
+    }
+
+    fn wire(events: &[SseEvent]) -> String {
+        events.iter().map(SseEvent::to_sse_string).collect()
+    }
+
+    #[test]
+    fn upstream_error_takes_precedence_over_unsigned_reasoning() {
+        // Given: native reasoning is still waiting for its signature.
+        let mut ctx = StreamContext::new_with_thinking("claude-opus-5", 1, true, HashMap::new());
+        let _ = ctx.generate_initial_events();
+        assert!(
+            ctx.process_kiro_event(&native_reasoning_event("pending-secret", None))
+                .is_empty()
+        );
+
+        // When: Kiro terminates the turn with an error event.
+        let mut events = ctx.process_kiro_event(&Event::Error {
+            error_code: "ThrottlingException".to_string(),
+            error_message: "rate exceeded".to_string(),
+        });
+        events.extend(ctx.generate_final_events());
+
+        // Then: the client sees the real upstream error instead of a missing-signature error.
+        let wire = wire(&events);
+        assert!(
+            wire.contains("Kiro error ThrottlingException: rate exceeded"),
+            "wire: {wire}"
+        );
+        assert!(!wire.contains("without a signature"), "wire: {wire}");
+        assert!(!wire.contains("pending-secret"), "wire: {wire}");
+        assert!(!wire.contains("event: message_stop"), "wire: {wire}");
+    }
+
+    #[test]
+    fn content_length_exception_after_unsigned_reasoning_keeps_max_tokens() {
+        // Given: native reasoning is still waiting for its signature.
+        let mut ctx = StreamContext::new_with_thinking("claude-opus-5", 1, true, HashMap::new());
+        let _ = ctx.generate_initial_events();
+        let _ = ctx.process_kiro_event(&native_reasoning_event("pending-secret", None));
+
+        // When: Kiro reports that the output length limit was reached.
+        let mut events = ctx.process_kiro_event(&Event::Exception {
+            exception_type: "ContentLengthExceededException".to_string(),
+            message: "too long".to_string(),
+        });
+        events.extend(ctx.generate_final_events());
+
+        // Then: the turn ends normally with max_tokens and the unsigned text is dropped.
+        let wire = wire(&events);
+        let message_delta = events
+            .iter()
+            .find(|event| event.event == "message_delta")
+            .expect("max_tokens completion should emit message_delta");
+        assert_eq!(message_delta.data["delta"]["stop_reason"], "max_tokens");
+        assert!(!wire.contains("event: error"), "wire: {wire}");
+        assert!(!wire.contains("pending-secret"), "wire: {wire}");
+    }
+
+    #[test]
+    fn signature_after_discarded_reasoning_does_not_sign_the_tail() {
+        // Given: unsigned reasoning was discarded because the output length limit was hit.
+        let mut ctx = StreamContext::new_with_thinking("claude-opus-5", 1, true, HashMap::new());
+        let _ = ctx.generate_initial_events();
+        let mut events = ctx.process_kiro_event(&native_reasoning_event("prefix-", None));
+        events.extend(ctx.process_kiro_event(&Event::Exception {
+            exception_type: "ContentLengthExceededException".to_string(),
+            message: "too long".to_string(),
+        }));
+
+        // When: a late reasoning tail arrives with the signature for the full text.
+        events.extend(ctx.process_kiro_event(&native_reasoning_event(
+            "tail",
+            Some("sig-for-prefix-and-tail"),
+        )));
+        events.extend(ctx.generate_final_events());
+
+        // Then: the tail is not emitted with a signature that does not match it.
+        let wire = wire(&events);
+        assert!(!wire.contains("tail"), "wire: {wire}");
+        assert!(!wire.contains("sig-for-prefix-and-tail"), "wire: {wire}");
+        assert!(!wire.contains("event: error"), "wire: {wire}");
+        let message_delta = events
+            .iter()
+            .find(|event| event.event == "message_delta")
+            .expect("max_tokens completion should emit message_delta");
+        assert_eq!(message_delta.data["delta"]["stop_reason"], "max_tokens");
+    }
+
+    #[test]
+    fn bookkeeping_events_do_not_split_native_reasoning() {
+        // Given: metering and context usage arrive between reasoning text and its signature.
+        let mut ctx = StreamContext::new_with_thinking("claude-opus-5", 1, true, HashMap::new());
+        let _ = ctx.generate_initial_events();
+        let mut events = Vec::new();
+        for event in [
+            native_reasoning_event("first ", None),
+            Event::Metering(()),
+            Event::ContextUsage(crate::kiro::model::events::ContextUsageEvent {
+                context_usage_percentage: 30.0,
+            }),
+            native_reasoning_event("second", Some("sig-full")),
+        ] {
+            events.extend(ctx.process_kiro_event(&event));
+        }
+
+        // Then: one complete thinking block carries all text and the signature.
+        assert!(!ctx.is_failed(), "wire: {}", wire(&events));
+        let thinking_starts = events
+            .iter()
+            .filter(|event| {
+                event.event == "content_block_start"
+                    && event.data["content_block"]["type"] == "thinking"
+            })
+            .count();
+        assert_eq!(thinking_starts, 1);
+        assert!(events.iter().any(|event| {
+            event.data["delta"]["type"] == "thinking_delta"
+                && event.data["delta"]["thinking"] == "first second"
+        }));
+        assert!(events.iter().any(|event| {
+            event.data["delta"]["type"] == "signature_delta"
+                && event.data["delta"]["signature"] == "sig-full"
+        }));
+    }
+
+    #[test]
+    fn bookkeeping_events_do_not_hide_missing_signature_at_eof() {
+        // Given: unsigned reasoning is followed only by bookkeeping events.
+        let mut ctx = StreamContext::new_with_thinking("claude-opus-5", 1, true, HashMap::new());
+        let _ = ctx.generate_initial_events();
+        let _ = ctx.process_kiro_event(&native_reasoning_event("pending-secret", None));
+        let _ = ctx.process_kiro_event(&Event::Metering(()));
+
+        // When: the stream ends.
+        let events = ctx.generate_final_events();
+
+        // Then: the missing signature is still a visible failure.
+        let wire = wire(&events);
+        assert!(wire.contains("without a signature"), "wire: {wire}");
+        assert!(!wire.contains("pending-secret"), "wire: {wire}");
     }
 
     #[test]

@@ -32,21 +32,27 @@ pub(crate) fn aggregate_content(
 ) -> AggregatedContent {
     let mut blocks = Vec::new();
     let mut native_reasoning_open = false;
+    let mut reasoning_discarded_by_upstream = false;
 
     for event in events {
-        if matches!(
-            event,
-            Event::AssistantResponse(_)
-                | Event::ToolUse(_)
-                | Event::Metadata(_)
-                | Event::Metering(_)
-                | Event::ContextUsage(_)
-                | Event::Error { .. }
-                | Event::Exception { .. }
-        ) {
-            native_reasoning_open = false;
+        match event {
+            Event::Error { .. } | Event::Exception { .. } => {
+                // 打开中的块必然是末尾那个未签名块（非空签名会立即关闭它）；
+                // 被上游错误终止时丢弃，避免缺签名判定遮蔽真实错误/停止原因。
+                // 之后的签名覆盖的是含被丢弃前缀的全文，不能用于残余尾部，故后续 reasoning 一律忽略
+                if native_reasoning_open {
+                    blocks.pop();
+                    reasoning_discarded_by_upstream = true;
+                }
+                native_reasoning_open = false;
+            }
+            Event::AssistantResponse(_) | Event::ToolUse(_) | Event::Metadata(_) => {
+                native_reasoning_open = false;
+            }
+            _ => {}
         }
         match event {
+            Event::ReasoningContent(_) if reasoning_discarded_by_upstream => {}
             Event::ReasoningContent(reasoning) => {
                 if let Some(data) = reasoning
                     .redacted_content
@@ -376,5 +382,74 @@ mod tests {
         assert!(!serde_json::to_string(&result.content)
             .unwrap()
             .contains("unsigned-a"));
+    }
+
+    fn reasoning(text: &str, signature: Option<&str>) -> Event {
+        Event::ReasoningContent(ReasoningContentEvent {
+            text: text.to_string(),
+            signature: signature.map(str::to_string),
+            redacted_content: None,
+        })
+    }
+
+    #[test]
+    fn upstream_exception_drops_unsigned_reasoning_instead_of_invalidating() {
+        // Given: Kiro stops with an exception while reasoning is still unsigned.
+        let events = vec![
+            reasoning("unsigned-secret", None),
+            Event::Exception {
+                exception_type: "ContentLengthExceededException".to_string(),
+                message: "too long".to_string(),
+            },
+        ];
+
+        // When: the non-stream response is aggregated.
+        let result = aggregate_content(&events, true, &HashMap::new());
+
+        // Then: the exception remains the terminal cause and no unsigned text is returned.
+        assert!(!result.has_invalid_reasoning);
+        assert!(result.content.is_empty());
+    }
+
+    #[test]
+    fn signature_after_discarded_reasoning_does_not_sign_the_tail() {
+        // Given: unsigned reasoning is discarded by a length-limit exception.
+        let events = vec![
+            reasoning("prefix-", None),
+            Event::Exception {
+                exception_type: "ContentLengthExceededException".to_string(),
+                message: "too long".to_string(),
+            },
+            reasoning("tail", Some("sig-for-prefix-and-tail")),
+        ];
+
+        // When: the non-stream response is aggregated.
+        let result = aggregate_content(&events, true, &HashMap::new());
+
+        // Then: the late signature does not authorize the retained tail.
+        assert!(!result.has_invalid_reasoning);
+        assert!(result.content.is_empty());
+    }
+
+    #[test]
+    fn bookkeeping_events_do_not_split_native_reasoning() {
+        // Given: metering and context usage arrive before the reasoning signature.
+        let events = vec![
+            reasoning("first ", None),
+            Event::Metering(()),
+            Event::ContextUsage(crate::kiro::model::events::ContextUsageEvent {
+                context_usage_percentage: 30.0,
+            }),
+            reasoning("second", Some("sig-full")),
+        ];
+
+        // When: the non-stream response is aggregated.
+        let result = aggregate_content(&events, true, &HashMap::new());
+
+        // Then: one signed thinking block carries all reasoning text.
+        assert!(!result.has_invalid_reasoning);
+        assert_eq!(result.content.len(), 1);
+        assert_eq!(result.content[0]["thinking"], "first second");
+        assert_eq!(result.content[0]["signature"], "sig-full");
     }
 }

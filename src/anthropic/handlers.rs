@@ -1259,6 +1259,13 @@ mod tests {
         )
     }
 
+    fn error_stream_frame(error_code: &str, payload: &str) -> Vec<u8> {
+        encode_frame(
+            &[(":message-type", "error"), (":error-code", error_code)],
+            payload,
+        )
+    }
+
     fn encode_frame(headers: &[(&str, &str)], payload: &str) -> Vec<u8> {
         let mut encoded_headers = Vec::new();
         for (name, value) in headers {
@@ -1567,6 +1574,13 @@ mod tests {
     }
 
     async fn non_stream_response(frames: Vec<u8>) -> (StatusCode, serde_json::Value) {
+        non_stream_response_with_thinking(frames, false).await
+    }
+
+    async fn non_stream_response_with_thinking(
+        frames: Vec<u8>,
+        thinking_enabled: bool,
+    ) -> (StatusCode, serde_json::Value) {
         let (url, server, _attempts) = sse_server(move |_| frames.clone()).await;
         let credentials = crate::kiro::model::credentials::KiroCredentials {
             kiro_api_key: Some("ksk_test_key".to_owned()),
@@ -1602,7 +1616,7 @@ mod tests {
             &request_body,
             "claude-sonnet-5-5",
             1,
-            false,
+            thinking_enabled,
             std::collections::HashMap::new(),
             TruncationState::new(),
             None,
@@ -1781,6 +1795,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exhausted_transient_error_after_unsigned_reasoning_surfaces_real_error() {
+        // Given: every attempt ends unsigned reasoning with Kiro's exact transient exception.
+        let (url, server, attempts) = sse_server(|_| {
+            [
+                event_stream_frame("reasoningContentEvent", r#"{"text":"secret-transient"}"#),
+                exception_frame(
+                    "InternalServerException",
+                    r#"{"message":"Encountered an unexpected error when processing the request, please try again."}"#,
+                ),
+            ]
+            .concat()
+        })
+        .await;
+        let initial = reqwest::get(url.clone())
+            .await
+            .expect("initial response should arrive");
+        let retry_url = url.clone();
+        let response = crate::kiro::stream_response::KiroStreamResponse::with_retry_request(
+            initial,
+            move || reqwest::get(retry_url.clone()),
+        );
+
+        // When: the startup retries are exhausted and the final attempt is replayed.
+        let wire = collect_sse(response, true).await;
+        server.abort();
+
+        // Then: the transient upstream exception is surfaced instead of a missing signature.
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert!(
+            wire.contains("Kiro exception InternalServerException"),
+            "wire: {wire}"
+        );
+        assert!(!wire.contains("without a signature"), "wire: {wire}");
+        assert!(!wire.contains("secret-transient"), "wire: {wire}");
+        assert!(!wire.contains("event: message_stop"), "wire: {wire}");
+    }
+
+    #[tokio::test]
+    async fn non_stream_length_limit_after_unsigned_reasoning_reports_length_limit() {
+        // Given: unsigned reasoning is cut off by the output length limit.
+        let frames = [
+            event_stream_frame("reasoningContentEvent", r#"{"text":"secret-pending"}"#),
+            exception_frame(
+                "ContentLengthExceededException",
+                r#"{"message":"too long"}"#,
+            ),
+        ]
+        .concat();
+
+        // When: the non-streaming handler aggregates the response with thinking enabled.
+        let (status, body) = non_stream_response_with_thinking(frames, true).await;
+
+        // Then: the length limit is reported as the cause, not a missing signature.
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(
+            body["error"]["message"],
+            "Kiro stream ended before the first safe model output: ContentLengthExceededException",
+            "{body}"
+        );
+        assert!(!body.to_string().contains("secret-pending"), "{body}");
+    }
+
+    #[tokio::test]
     async fn blank_signature_does_not_mask_explicit_refusal() {
         let (url, server, attempts) = sse_server(|_| {
             [
@@ -1812,6 +1889,41 @@ mod tests {
         assert!(wire.contains("CONTENT_FILTERED/REASONING_EXTRACTION"), "wire: {wire}");
         assert!(!wire.contains("ended without a signature"), "wire: {wire}");
         assert!(!wire.contains("secret-blank-signature"), "wire: {wire}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn upstream_error_after_unsigned_reasoning_surfaces_real_error() {
+        // Given: Kiro fails with a non-transient error before the reasoning signature.
+        let (url, server, attempts) = sse_server(|_| {
+            [
+                event_stream_frame("reasoningContentEvent", r#"{"text":"secret-pending"}"#),
+                error_stream_frame("ThrottlingException", "rate exceeded"),
+            ]
+            .concat()
+        })
+        .await;
+        let initial = reqwest::get(url.clone())
+            .await
+            .expect("initial response should arrive");
+        let retry_url = url.clone();
+        let response = crate::kiro::stream_response::KiroStreamResponse::with_retry_request(
+            initial,
+            move || reqwest::get(retry_url.clone()),
+        );
+
+        // When: the client consumes the converted SSE stream.
+        let wire = collect_sse(response, true).await;
+        server.abort();
+
+        // Then: the real upstream error wins over the missing signature, without retries.
+        assert!(
+            wire.contains("Kiro error ThrottlingException: rate exceeded"),
+            "wire: {wire}"
+        );
+        assert!(!wire.contains("without a signature"), "wire: {wire}");
+        assert!(!wire.contains("secret-pending"), "wire: {wire}");
+        assert!(!wire.contains("event: message_stop"), "wire: {wire}");
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 

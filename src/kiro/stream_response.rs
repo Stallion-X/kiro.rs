@@ -456,16 +456,12 @@ fn is_exact_transient_message(payload: &str) -> bool {
         .is_some_and(|message| message == TRANSIENT_UPSTREAM_ERROR)
 }
 
+/// 未签名 reasoning 之后出现即说明 reasoning 已在缺签名状态下结束。
+/// 不含 Error/Exception（让真实上游错误按自身语义重试或透传）和 metering/contextUsage（纯记账）。
 fn is_output_transition_event(event: &Event) -> bool {
     matches!(
         event,
-        Event::AssistantResponse(_)
-            | Event::ToolUse(_)
-            | Event::Metadata(_)
-            | Event::Metering(_)
-            | Event::ContextUsage(_)
-            | Event::Error { .. }
-            | Event::Exception { .. }
+        Event::AssistantResponse(_) | Event::ToolUse(_) | Event::Metadata(_)
     )
 }
 
