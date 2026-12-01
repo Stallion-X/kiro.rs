@@ -9,11 +9,11 @@
 ### OpenCode配置effort
 ```json
 "variants": {
-  "low": { "thinking": { "type": "adaptive", "display": "summarized" }, "output_config": {"effort": "low"} },
-  "medium": { "thinking": { "type": "adaptive", "display": "summarized" }, "output_config": {"effort": "medium"} },
-  "high": { "thinking": { "type": "adaptive", "display": "summarized" }, "output_config": {"effort": "high"} },
-  "xhigh": { "thinking": { "type": "adaptive", "display": "summarized" }, "output_config": {"effort": "xhigh"} },
-  "max": { "thinking": { "type": "adaptive", "display": "summarized" }, "output_config": {"effort": "max"} }
+  "low": { "thinking": { "type": "adaptive", "display": "summarized" }, "effort": "low" },
+  "medium": { "thinking": { "type": "adaptive", "display": "summarized" }, "effort": "medium" },
+  "high": { "thinking": { "type": "adaptive", "display": "summarized" }, "effort": "high" },
+  "xhigh": { "thinking": { "type": "adaptive", "display": "summarized" }, "effort": "xhigh" },
+  "max": { "thinking": { "type": "adaptive", "display": "summarized" }, "effort": "max" }
 }
 ```
 
