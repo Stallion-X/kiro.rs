@@ -2,6 +2,7 @@
 name = "kiro-rs"
 version = "2026.3.1"
 edition = "2024"
+license-file = "LICENSE"
 
 [features]
 default = ["native-tls"]
